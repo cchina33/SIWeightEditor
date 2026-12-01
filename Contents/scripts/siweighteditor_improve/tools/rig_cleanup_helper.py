@@ -1367,50 +1367,583 @@ def execute_orient_joints(
     return {"processed": len(all_affected), "end_zeroed": end_zeroed}
 
 
-def tweak_joint_orient_axis(joints, axis, degrees):
-    """子ジョイントのワールド位置・回転を維持したまま、選択ジョイントのローカル軸を指定角度だけ回す。"""
-    ordered = sorted(set(joints), key=_dag_depth)
-    axis_l = axis.lower()
-    rx = math.radians(degrees) if axis_l == "x" else 0.0
-    ry = math.radians(degrees) if axis_l == "y" else 0.0
-    rz = math.radians(degrees) if axis_l == "z" else 0.0
-    delta_mat = om2.MEulerRotation(rx, ry, rz, om2.MEulerRotation.kXYZ).asMatrix()
-
-    updated = []
-    for jnt in ordered:
-        if not cmds.objExists(jnt):
+def _capture_direct_children_world_state(jnt):
+    """ジョイント直下の子トランスフォーム（子ジョイント含む）のワールド位置・回転状態を記録する。"""
+    direct_children = cmds.listRelatives(jnt, children=True, type="transform", fullPath=True) or []
+    saved_children = []
+    for child in direct_children:
+        if not cmds.objExists(child):
             continue
-        if not _is_attr_editable(jnt, "jointOrient"):
-            continue
-
-        direct_children = cmds.listRelatives(jnt, children=True, type="transform", fullPath=True) or []
-        saved_children = []
-        for child in direct_children:
-            ws_pos = cmds.xform(child, q=True, ws=True, t=True)
+        try:
+            ws_pos = [float(v) for v in cmds.xform(child, q=True, ws=True, t=True)]
             ws_rot_mat = _get_orthonormal_rotation_matrix(child)
             is_jnt = cmds.nodeType(child) == "joint"
             had_zero_rot = False
             if is_jnt:
                 c_rot = cmds.getAttr(child + ".rotate")[0]
                 had_zero_rot = all(abs(v) <= EPSILON_ROT for v in c_rot)
-            saved_children.append((child, ws_pos, ws_rot_mat, is_jnt, had_zero_rot))
+            saved_children.append({
+                "node": child,
+                "ws_pos": ws_pos,
+                "ws_rot_mat": ws_rot_mat,
+                "is_jnt": is_jnt,
+                "had_zero_rot": had_zero_rot,
+            })
+        except Exception:
+            continue
+    return saved_children
 
-        old_world_rot = _get_orthonormal_rotation_matrix(jnt)
-        new_world_rot = delta_mat * old_world_rot
+
+def _restore_direct_children_world_state(saved_children):
+    """退避しておいた直下子ノード群のワールド位置・ワールド回転を厳密に復元する。"""
+    for item in (saved_children or []):
+        child = item["node"]
+        if not cmds.objExists(child):
+            continue
+        ws_pos = item["ws_pos"]
+        ws_rot_mat = item["ws_rot_mat"]
+        is_jnt = item["is_jnt"]
+        had_zero_rot = item["had_zero_rot"]
+        try:
+            if _is_attr_editable(child, "translate"):
+                cmds.xform(child, ws=True, t=ws_pos)
+            if is_jnt:
+                if had_zero_rot and _is_attr_editable(child, "jointOrient") and _is_attr_editable(child, "rotate"):
+                    _set_joint_world_rot_to_orient(child, ws_rot_mat)
+                elif _is_attr_editable(child, "rotate"):
+                    parent_rot = _get_parent_rotation_matrix(child)
+                    jo = cmds.getAttr(child + ".jointOrient")[0]
+                    rot_order = int(cmds.getAttr(child + ".rotateOrder"))
+                    new_deg = compute_local_rotate_euler_from_matrices(
+                        [float(ws_rot_mat[i]) for i in range(16)],
+                        [float(parent_rot[i]) for i in range(16)],
+                        jo,
+                        rotate_order=rot_order,
+                    )
+                    cmds.setAttr(child + ".rotate", new_deg[0], new_deg[1], new_deg[2], type="double3")
+            else:
+                if _is_attr_editable(child, "rotate"):
+                    parent_rot = _get_parent_rotation_matrix(child)
+                    local_mat = ws_rot_mat * parent_rot.inverse()
+                    euler = om2.MTransformationMatrix(local_mat).rotation(asQuaternion=False)
+                    try:
+                        rot_order = int(cmds.getAttr(child + ".rotateOrder"))
+                        euler.reorderIt(rot_order)
+                    except Exception:
+                        pass
+                    dx = math.degrees(euler.x)
+                    dy = math.degrees(euler.y)
+                    dz = math.degrees(euler.z)
+                    dx = 0.0 if abs(dx) < 1e-6 else dx
+                    dy = 0.0 if abs(dy) < 1e-6 else dy
+                    dz = 0.0 if abs(dz) < 1e-6 else dz
+                    cmds.setAttr(child + ".rotate", dx, dy, dz, type="double3")
+        except Exception:
+            pass
+
+
+def capture_joint_local_axis_snapshot(joints):
+    """スライダー等でローカル軸をリアルタイム調整するための基準姿勢と子ノード状態を記録する。"""
+    ordered = sorted(
+        set(j for j in (joints or []) if cmds.objExists(j) and cmds.nodeType(j) == "joint"),
+        key=_dag_depth,
+    )
+    snapshot = []
+    for jnt in ordered:
+        if not (_is_attr_editable(jnt, "jointOrient") and _is_attr_editable(jnt, "rotate")):
+            continue
+        try:
+            base_world_rot = _get_orthonormal_rotation_matrix(jnt)
+            base_orient = [float(v) for v in cmds.getAttr(jnt + ".jointOrient")[0]]
+            children_state = _capture_direct_children_world_state(jnt)
+            snapshot.append({
+                "joint": jnt,
+                "base_world_rot": base_world_rot,
+                "base_orient": base_orient,
+                "children": children_state,
+            })
+        except Exception:
+            continue
+    return snapshot
+
+
+def apply_joint_local_axis_delta(snapshot, rx_deg=0.0, ry_deg=0.0, rz_deg=0.0):
+    """基準スナップショットに対してローカル X/Y/Z 軸の相対回転を適用し、子ノードの位置・回転を不動に保つ。"""
+    if not snapshot:
+        return []
+    delta_mat = om2.MEulerRotation(
+        math.radians(float(rx_deg)),
+        math.radians(float(ry_deg)),
+        math.radians(float(rz_deg)),
+        om2.MEulerRotation.kXYZ,
+    ).asMatrix()
+
+    updated = []
+    for entry in snapshot:
+        jnt = entry["joint"]
+        if not cmds.objExists(jnt):
+            continue
+        new_world_rot = delta_mat * entry["base_world_rot"]
         if _set_joint_world_rot_to_orient(jnt, new_world_rot):
-            for child, ws_pos, ws_rot_mat, is_jnt, had_zero_rot in saved_children:
-                if not cmds.objExists(child):
-                    continue
+            _restore_direct_children_world_state(entry["children"])
+            updated.append(jnt)
+    return updated
+
+
+def set_joint_orient_keeping_children(joints, orient_xyz):
+    """子ノードのワールド位置・回転を維持したまま、選択ジョイントの jointOrient を指定値（度）へ設定する。"""
+    ordered = sorted(
+        set(j for j in (joints or []) if cmds.objExists(j) and cmds.nodeType(j) == "joint"),
+        key=_dag_depth,
+    )
+    ox, oy, oz = float(orient_xyz[0]), float(orient_xyz[1]), float(orient_xyz[2])
+    ox = 0.0 if abs(ox) < 1e-6 else ox
+    oy = 0.0 if abs(oy) < 1e-6 else oy
+    oz = 0.0 if abs(oz) < 1e-6 else oz
+
+    updated = []
+    for jnt in ordered:
+        if not _is_attr_editable(jnt, "jointOrient"):
+            continue
+        saved_children = _capture_direct_children_world_state(jnt)
+        try:
+            cmds.setAttr(jnt + ".jointOrient", ox, oy, oz, type="double3")
+            if _is_attr_editable(jnt, "rotateAxis"):
+                cmds.setAttr(jnt + ".rotateAxis", 0.0, 0.0, 0.0, type="double3")
+            _restore_direct_children_world_state(saved_children)
+            updated.append(jnt)
+        except Exception:
+            continue
+    return updated
+
+
+def freeze_joint_transformations_keeping_children(
+    joints,
+    freeze_rotate=True,
+    freeze_joint_orient=False,
+):
+    """子ノードの位置・回転を維持したまま、選択ジョイントの Rotate / Joint orient をフリーズする。"""
+    if not freeze_rotate and not freeze_joint_orient:
+        return []
+    ordered = sorted(
+        set(j for j in (joints or []) if cmds.objExists(j) and cmds.nodeType(j) == "joint"),
+        key=_dag_depth,
+    )
+    updated = []
+    for jnt in ordered:
+        saved_children = _capture_direct_children_world_state(jnt)
+        changed = False
+        try:
+            if freeze_rotate and freeze_joint_orient:
+                # Rotate / RotateAxis / JointOrient をすべて (0, 0, 0) へフリーズする
+                if _is_attr_editable(jnt, "jointOrient") and _is_attr_editable(jnt, "rotate"):
+                    cmds.setAttr(jnt + ".rotate", 0.0, 0.0, 0.0, type="double3")
+                    if _is_attr_editable(jnt, "rotateAxis"):
+                        cmds.setAttr(jnt + ".rotateAxis", 0.0, 0.0, 0.0, type="double3")
+                    cmds.setAttr(jnt + ".jointOrient", 0.0, 0.0, 0.0, type="double3")
+                    changed = True
+            elif freeze_rotate:
+                # 現在の Rotate / RotateAxis を jointOrient へ焼き込み、Rotate・RotateAxis を 0 にする
+                if _is_attr_editable(jnt, "jointOrient") and _is_attr_editable(jnt, "rotate"):
+                    world_rot = _get_orthonormal_rotation_matrix(jnt)
+                    changed = _set_joint_world_rot_to_orient(jnt, world_rot)
+            elif freeze_joint_orient:
+                # jointOrient のみを (0, 0, 0) へフリーズする（Rotate は維持）
+                if _is_attr_editable(jnt, "jointOrient"):
+                    cmds.setAttr(jnt + ".jointOrient", 0.0, 0.0, 0.0, type="double3")
+                    changed = True
+
+            if changed:
+                _restore_direct_children_world_state(saved_children)
+                updated.append(jnt)
+        except Exception:
+            continue
+    return updated
+
+
+def bake_rotate_axis_to_orient_keeping_children(joints):
+    """LRA 回転ツールで変更された rotateAxis を、子ノードの位置・回転を維持したまま jointOrient へ焼き込む。"""
+    return freeze_joint_transformations_keeping_children(
+        joints,
+        freeze_rotate=True,
+        freeze_joint_orient=False,
+    )
+
+
+def tweak_joint_orient_axis(joints, axis, degrees):
+    """子ジョイントのワールド位置・回転を維持したまま、選択ジョイントのローカル軸を指定角度だけ回す。"""
+    axis_l = axis.lower()
+    rx = float(degrees) if axis_l == "x" else 0.0
+    ry = float(degrees) if axis_l == "y" else 0.0
+    rz = float(degrees) if axis_l == "z" else 0.0
+    snapshot = capture_joint_local_axis_snapshot(joints)
+    return apply_joint_local_axis_delta(snapshot, rx_deg=rx, ry_deg=ry, rz_deg=rz)
+
+
+def _compute_maya_mirrored_joint_world_xform(src_jnt, mirror_plane="YZ", mirror_behavior=True):
+    """単体の一時ジョイントへ Maya 標準 mirrorJoint を適用して正確なミラー後ワールド位置・回転行列を算出する。"""
+    src_ws_pos = [float(v) for v in cmds.xform(src_jnt, q=True, ws=True, t=True)]
+    src_ws_rot = _get_orthonormal_rotation_matrix(src_jnt)
+    src_rot_order = int(cmds.getAttr(src_jnt + ".rotateOrder"))
+
+    prev_undo = cmds.undoInfo(q=True, stateWithoutFlush=True)
+    prev_sel = cmds.ls(sl=True, long=True) or []
+    cmds.undoInfo(stateWithoutFlush=False)
+    tmp_src = None
+    tmp_mir = None
+    try:
+        cmds.select(clear=True)
+        tmp_src = cmds.joint(
+            name="siweTempMirrorSrc",
+            p=(src_ws_pos[0], src_ws_pos[1], src_ws_pos[2]),
+        )
+        cmds.setAttr(tmp_src + ".rotateOrder", src_rot_order)
+        _set_joint_world_rot_to_orient(tmp_src, src_ws_rot)
+
+        plane_u = (mirror_plane or "YZ").upper()
+        kwargs = {
+            "mirrorBehavior": bool(mirror_behavior),
+            "searchReplace": ("siweTempMirrorSrc", "siweTempMirrorDst"),
+        }
+        if plane_u == "XY":
+            kwargs["mirrorXY"] = True
+        elif plane_u == "XZ":
+            kwargs["mirrorXZ"] = True
+        else:
+            kwargs["mirrorYZ"] = True
+
+        mir_res = cmds.mirrorJoint(tmp_src, **kwargs) or []
+        if not mir_res:
+            raise RuntimeError("一時ジョイントの mirrorJoint に失敗しました。")
+        tmp_mir = mir_res[0]
+        dst_ws_pos = [float(v) for v in cmds.xform(tmp_mir, q=True, ws=True, t=True)]
+        dst_ws_rot = _get_orthonormal_rotation_matrix(tmp_mir)
+        return dst_ws_pos, dst_ws_rot
+    finally:
+        for node in (tmp_mir, tmp_src):
+            if node and cmds.objExists(node):
                 try:
-                    if _is_attr_editable(child, "translate"):
-                        cmds.xform(child, ws=True, t=ws_pos)
-                    if is_jnt and had_zero_rot:
-                        _set_joint_world_rot_to_orient(child, ws_rot_mat)
+                    cmds.delete(node)
                 except Exception:
                     pass
-            updated.append(jnt)
+        if prev_sel:
+            existing = [n for n in prev_sel if cmds.objExists(n)]
+            if existing:
+                try:
+                    cmds.select(existing, replace=True)
+                except Exception:
+                    pass
+        else:
+            try:
+                cmds.select(clear=True)
+            except Exception:
+                pass
+        cmds.undoInfo(stateWithoutFlush=prev_undo)
 
-    return updated
+
+def _resolve_mirror_target_name_and_existing(src_jnt, all_joints, search_str="", replace_str=""):
+    """選択ジョイントに対する反対側の目標短縮名と既存ジョイントフルパス（存在すれば）を解決する。"""
+    src_short = src_jnt.split("|")[-1]
+    s_txt = (search_str or "").strip()
+    r_txt = (replace_str or "").strip()
+
+    short_to_paths = {}
+    for cand in all_joints:
+        if cand == src_jnt:
+            continue
+        sn = cand.split("|")[-1]
+        short_to_paths.setdefault(sn, []).append(cand)
+
+    # 手動の検索・置換文字列が指定されている場合はそれを最優先する
+    if s_txt:
+        target_short = ""
+        if s_txt in src_short:
+            target_short = src_short.replace(s_txt, r_txt)
+        elif r_txt and r_txt in src_short:
+            target_short = src_short.replace(r_txt, s_txt)
+        if target_short and target_short != src_short:
+            matches = short_to_paths.get(target_short)
+            existing = matches[0] if matches else None
+            return target_short, existing
+
+    # 自動検出（Left <-> Right / L_ <-> R_ / _L <-> _R 等）
+    existing_auto = find_opposite_joint_in_list(src_jnt, all_joints)
+    if existing_auto:
+        return existing_auto.split("|")[-1], existing_auto
+
+    candidates = build_opposite_joint_name_candidates(src_short)
+    if candidates:
+        return candidates[0], None
+
+    return src_short + "_mirrored", None
+
+
+def mirror_selected_joints_only(
+    joints,
+    mirror_plane="YZ",
+    mirror_behavior=True,
+    search_str="",
+    replace_str="",
+    update_existing=True,
+    mirror_position=True,
+    mirror_orientation=True,
+    base_storage_dir=None,
+):
+    """選択しているジョイントのみ（子階層は複製・回転しない）をミラージョイントまたは既存反対側ボーンへ反映する。"""
+    ordered = sorted(
+        set(j for j in (joints or []) if cmds.objExists(j) and cmds.nodeType(j) == "joint"),
+        key=_dag_depth,
+    )
+    if not ordered:
+        raise RuntimeError("ミラー対象のジョイントが選択されていません。")
+
+    orig_frame = float(cmds.currentTime(q=True))
+    prev_autokey = None
+    try:
+        prev_autokey = bool(cmds.autoKeyframe(q=True, state=True))
+        if prev_autokey:
+            cmds.autoKeyframe(state=False)
+    except Exception:
+        prev_autokey = None
+
+    updated_joints = []
+    created_joints = []
+    skipped_joints = []
+    pairs = []
+    total_restored_keys = 0
+    restored_key_joint_set = set()
+    all_key_snapshots_for_backup = {}
+    key_backup_path = None
+
+    try:
+        for src_jnt in ordered:
+            if not cmds.objExists(src_jnt):
+                continue
+            all_joints = cmds.ls(type="joint", long=True) or []
+            target_short, existing_dst = _resolve_mirror_target_name_and_existing(
+                src_jnt,
+                all_joints,
+                search_str=search_str,
+                replace_str=replace_str,
+            )
+
+            dst_ws_pos, dst_ws_rot = _compute_maya_mirrored_joint_world_xform(
+                src_jnt,
+                mirror_plane=mirror_plane,
+                mirror_behavior=mirror_behavior,
+            )
+
+            if existing_dst and update_existing and cmds.objExists(existing_dst):
+                # 既存の反対側ボーンと直下子ジョイントのキーフレームを一時保存してから更新する
+                saved_children = _capture_direct_children_world_state(existing_dst)
+                direct_child_joints = [item["node"] for item in saved_children if item["is_jnt"]]
+                key_targets = [existing_dst] + direct_child_joints
+                key_snapshot = snapshot_joints_keyframes_exact(
+                    key_targets,
+                    channels=("translate", "rotate", "scale"),
+                )
+
+                old_local_tr_map = {}
+                for k_jnt in key_snapshot:
+                    if cmds.objExists(k_jnt):
+                        try:
+                            old_local_tr_map[k_jnt] = [float(v) for v in cmds.getAttr(k_jnt + ".translate")[0]]
+                        except Exception:
+                            pass
+                    all_key_snapshots_for_backup[k_jnt] = key_snapshot[k_jnt]
+
+                dst_had_rot_keys = existing_dst in key_snapshot and any(
+                    ch in key_snapshot[existing_dst] for ch in ("rotateX", "rotateY", "rotateZ")
+                )
+
+                # キーフレーム接続がある場合は一時的に接続解除してからミラーコピーを実行する
+                if key_snapshot:
+                    dst_break_chs = []
+                    if mirror_position and existing_dst in key_snapshot:
+                        dst_break_chs.append("translate")
+                    if mirror_orientation and existing_dst in key_snapshot:
+                        dst_break_chs.extend(["rotate", "jointOrient", "rotateAxis"])
+                    if dst_break_chs:
+                        break_and_unlock_joint_attrs(
+                            [existing_dst],
+                            channels=dst_break_chs,
+                            delete_unused_anim_curves=True,
+                        )
+                    keyed_children = [c for c in direct_child_joints if c in key_snapshot]
+                    if keyed_children:
+                        break_and_unlock_joint_attrs(
+                            keyed_children,
+                            channels=("translate", "rotate", "jointOrient", "rotateAxis"),
+                            delete_unused_anim_curves=True,
+                        )
+
+                changed = False
+                try:
+                    if mirror_position and _is_attr_editable(existing_dst, "translate"):
+                        cmds.xform(existing_dst, ws=True, t=dst_ws_pos)
+                        changed = True
+                    if mirror_orientation:
+                        cur_rot = cmds.getAttr(existing_dst + ".rotate")[0]
+                        had_zero_rot = all(abs(v) <= EPSILON_ROT for v in cur_rot)
+                        if (had_zero_rot or dst_had_rot_keys) and _is_attr_editable(existing_dst, "jointOrient") and _is_attr_editable(existing_dst, "rotate"):
+                            if _set_joint_world_rot_to_orient(existing_dst, dst_ws_rot):
+                                changed = True
+                        elif _is_attr_editable(existing_dst, "rotate"):
+                            parent_rot = _get_parent_rotation_matrix(existing_dst)
+                            jo = cmds.getAttr(existing_dst + ".jointOrient")[0]
+                            rot_order = int(cmds.getAttr(existing_dst + ".rotateOrder"))
+                            new_deg = compute_local_rotate_euler_from_matrices(
+                                [float(dst_ws_rot[i]) for i in range(16)],
+                                [float(parent_rot[i]) for i in range(16)],
+                                jo,
+                                rotate_order=rot_order,
+                            )
+                            cmds.setAttr(existing_dst + ".rotate", new_deg[0], new_deg[1], new_deg[2], type="double3")
+                            changed = True
+                    _restore_direct_children_world_state(saved_children)
+                except Exception:
+                    changed = False
+
+                # 一時保存しておいたキーフレームを再度書き込む（ポージングを維持）
+                if key_snapshot:
+                    tr_names = ("translateX", "translateY", "translateZ")
+                    for k_jnt, j_data in key_snapshot.items():
+                        if not cmds.objExists(k_jnt):
+                            continue
+                        cur_tr = None
+                        if k_jnt in old_local_tr_map:
+                            try:
+                                cur_tr = [float(v) for v in cmds.getAttr(k_jnt + ".translate")[0]]
+                            except Exception:
+                                cur_tr = None
+                        for ch_name, curve_data in j_data.items():
+                            attr = "{0}.{1}".format(k_jnt, ch_name)
+                            if not cmds.objExists(attr):
+                                continue
+                            prefix = ch_name[:-1]
+                            _ensure_attr_unlocked_for_key(k_jnt, prefix)
+                            val_offset = 0.0
+                            if ch_name in tr_names and cur_tr is not None and k_jnt in old_local_tr_map:
+                                ax_idx = tr_names.index(ch_name)
+                                delta_v = cur_tr[ax_idx] - old_local_tr_map[k_jnt][ax_idx]
+                                if abs(delta_v) > 1e-6:
+                                    val_offset = delta_v
+                            try:
+                                written = _apply_attr_keyframe_snapshot(
+                                    attr,
+                                    curve_data,
+                                    zero_at_base_frame=False,
+                                    value_offset=val_offset,
+                                )
+                                if written > 0:
+                                    total_restored_keys += written
+                                    restored_key_joint_set.add(k_jnt)
+                            except Exception:
+                                pass
+
+                if changed:
+                    updated_joints.append(existing_dst)
+                    pairs.append((src_jnt, existing_dst, "updated"))
+                else:
+                    skipped_joints.append(src_jnt)
+                continue
+
+            # 新規に単体ジョイントのみ作成する（子階層は複製しない）
+            dst_parent = None
+            src_parents = cmds.listRelatives(src_jnt, parent=True, fullPath=True) or []
+            if src_parents:
+                sp = src_parents[0]
+                if cmds.nodeType(sp) == "joint":
+                    _, opp_parent = _resolve_mirror_target_name_and_existing(
+                        sp,
+                        all_joints,
+                        search_str=search_str,
+                        replace_str=replace_str,
+                    )
+                    dst_parent = opp_parent if (opp_parent and cmds.objExists(opp_parent)) else sp
+                else:
+                    dst_parent = sp
+
+            if dst_parent and cmds.objExists(dst_parent):
+                cmds.select(dst_parent, replace=True)
+            else:
+                cmds.select(clear=True)
+
+            create_name = target_short.split(":")[-1]
+            cmds.joint(name=create_name)
+            created_sel = cmds.ls(sl=True, type="joint", long=True) or []
+            if not created_sel:
+                skipped_joints.append(src_jnt)
+                continue
+            new_jnt = created_sel[0]
+
+            # 回転順・半径・Segment Scale Compensate・ローカル軸表示を引き継ぐ
+            for attr_name in ("rotateOrder", "radius", "segmentScaleCompensate", "displayLocalAxis"):
+                try:
+                    if cmds.attributeQuery(attr_name, node=src_jnt, exists=True) and cmds.attributeQuery(attr_name, node=new_jnt, exists=True):
+                        cmds.setAttr(new_jnt + "." + attr_name, cmds.getAttr(src_jnt + "." + attr_name))
+                except Exception:
+                    pass
+
+            try:
+                cmds.xform(new_jnt, ws=True, t=dst_ws_pos)
+                _set_joint_world_rot_to_orient(new_jnt, dst_ws_rot)
+            except Exception:
+                pass
+
+            created_joints.append(new_jnt)
+            pairs.append((src_jnt, new_jnt, "created"))
+
+        # キーフレーム退避があった場合は念のため JSON バックアップを保存し、現在フレームを再評価する
+        if all_key_snapshots_for_backup and base_storage_dir:
+            try:
+                backup_dir = get_pose_backup_dir(base_storage_dir)
+                stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+                key_backup_path = os.path.join(backup_dir, "mirror_joint_keys_{0}.json".format(stamp))
+                with open(key_backup_path, "w") as fp:
+                    json.dump(
+                        {
+                            "version": 1,
+                            "saved_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            "source_joints": list(ordered),
+                            "keyframes": all_key_snapshots_for_backup,
+                        },
+                        fp,
+                        indent=2,
+                    )
+            except Exception:
+                key_backup_path = None
+
+        if total_restored_keys > 0:
+            try:
+                cmds.currentTime(orig_frame, edit=True)
+            except Exception:
+                pass
+    finally:
+        if prev_autokey is True:
+            try:
+                cmds.autoKeyframe(state=True)
+            except Exception:
+                pass
+
+    result_joints = updated_joints + created_joints
+    if result_joints:
+        existing_res = [j for j in result_joints if cmds.objExists(j)]
+        if existing_res:
+            try:
+                cmds.select(existing_res, replace=True)
+            except Exception:
+                pass
+
+    return {
+        "updated": updated_joints,
+        "created": created_joints,
+        "skipped": skipped_joints,
+        "pairs": pairs,
+        "restored_keys": total_restored_keys,
+        "restored_key_joints": len(restored_key_joint_set),
+        "key_backup_path": key_backup_path,
+    }
 
 
 def toggle_local_axes_visibility(joints):
@@ -2448,20 +2981,27 @@ def snapshot_joints_keyframes_exact(joints, channels=("translate", "rotate", "sc
     return snapshot
 
 
-def _apply_attr_keyframe_snapshot(attr, curve_data, zero_at_base_frame=False, base_frame=0.0):
-    """退避済みキーフレームを属性へそのまま書き戻す（必要時のみ基準フレーム値を 0.0 に固定）。"""
+def _apply_attr_keyframe_snapshot(
+    attr,
+    curve_data,
+    zero_at_base_frame=False,
+    base_frame=0.0,
+    value_offset=0.0,
+):
+    """退避済みキーフレームを属性へそのまま書き戻す（必要時のみ基準フレーム固定・オフセット加算）。"""
     keys = list(curve_data.get("keys") or [])
     if not keys:
         return 0
 
     has_base_key = False
     written = 0
+    off = float(value_offset or 0.0)
     for k in keys:
         t_f = float(k["time"])
         is_base = abs(t_f - float(base_frame)) <= 1e-4
         if is_base:
             has_base_key = True
-        val = 0.0 if (zero_at_base_frame and is_base) else float(k["value"])
+        val = 0.0 if (zero_at_base_frame and is_base) else (float(k["value"]) + off)
         cmds.setKeyframe(attr, time=(t_f,), value=val)
         written += 1
 

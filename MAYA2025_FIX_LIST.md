@@ -2,13 +2,13 @@
 
 `README.md` に記載されている全機能を対象に、**Maya 2025〜2027（Python 3.11〜3.13 / PySide6・Qt6 / Maya 2022+ デフォーマ仕様）** での互換性・不具合を検証し、実施した修正および機能拡張の内容をまとめた一覧です。
 
-### マルチバージョン検証環境（全 38 スクリプト構文＆警告ゼロ確認済み）
+### マルチバージョン検証環境（全 46 スクリプト構文＆警告ゼロ確認済み）
 
 | Maya バージョン | Python | PySide6 / Qt6 | 構文エラー / 警告 | 備考 |
 | :--- | :--- | :--- | :---: | :--- |
-| **Maya 2025** | `3.11.4` | `6.5.3` | **0 / 0** | 全 38 `.py` ファイル確認済み |
-| **Maya 2026** | `3.11.9` | `6.5.3` | **0 / 0** | 全 38 `.py` ファイル確認済み |
-| **Maya 2027** | `3.13.9` | `6.8.3` | **0 / 0** | 全 38 ファイル構文・31 モジュール実機 import・同梱プラグイン 2 本ロード・主要機能スモークテスト・フォーク元共存起動すべて確認済み |
+| **Maya 2025** | `3.11.4` | `6.5.3` | **0 / 0** | 全 46 `.py` ファイル確認済み・実機自動テスト（モデル修正 8 件・LRA／Freeze／単体ミラー 7 件・分割整合性監査）全 PASS |
+| **Maya 2026** | `3.11.9` | `6.5.3` | **0 / 0** | 全 46 `.py` ファイル確認済み |
+| **Maya 2027** | `3.13.9` | `6.8.3` | **0 / 0** | 全 46 `.py` ファイル構文・主要機能スモークテスト・フォーク元共存起動確認済み |
 
 ---
 
@@ -153,6 +153,8 @@ Maya 2025 互換化に続き、実務運用で発生した不具合の解消お�
 | **ジョイント検索 / ピッカー** | 非モーダル検索ウィンドウ（リアルタイム絞り込み・範囲／左右フィルタ・統計表示・厳密一致・シーン選択同期）および人型／実スケルトン 2D ボーンピッカー連携 | `editor/widgets.py`, `editor/view_controller.py`, `tools/bone_picker_window.py` |
 | **Bone Vis 改良 ＆ メニュー／コピー** | ウェイト 0 選択ボーンのラベル・マーカー視覚化（接続ライン非表示）、Shift/Ctrl 右クリックメニュー日本語化、数値セル／ボーン名ヘッダーからのボーン名コピー | `viewport/bone_visualizer.py`, `siwe_bone_visualizer.py`, `editor/weight_ops.py`, `editor/view_controller.py` |
 | **ツールバー / Remap UI 改善** | 追加機能ボタンを `+View`（表示系）と `+Win`（ウィンドウ系）へ分離・色分け、Bone Weight Remap 上部ガイド追加 | `editor/ui_builder.py`, `tools/bone_remap_window.py` |
+| **ジョイント修正タブ拡張** | タブ名を「ジョイント修正」へ改称、LRA リアルタイム修正（子ボーン固定）、`Freeze Transformations`（`Rotate` / `Joint orient` 選択式）、選択ボーンのみミラージョイント（既存反対側ボーンのキー退避＆再書込対応） | `tools/rig_cleanup_helper.py`, `tools/model_edit/joint_edit_tab.py` |
+| **Model Edit モジュール分割** | 約 6,358 行の `model_edit_window.py` を `tools/model_edit/` パッケージ（コア＋6 タブ Mixin）＋ファサードへ分割し保守性を向上 | `tools/model_edit_window.py`, `tools/model_edit/*` |
 
 ---
 
@@ -340,3 +342,42 @@ Maya 2025 互換化に続き、実務運用で発生した不具合の解消お�
     - `finish_modeling_selected()` で「修正中（`editing`）」レコードがある場合は修正中のみを対象とし、メッシュ単位の `try/except` により 1 件失敗しても残りの全メッシュの再バインドを継続（失敗分は `editing` のまま保持し、ステータス＆ログ表示へ原因を明示）。
     - `finish_modeling_and_restore()` に `bindMethod` 引き継ぎ・`dropoffRate`（0.1〜10.0）／`maxInfluences`（1 以上）安全クランプ・重複インフルエンス除去・安全フラグ自動リトライ・終了前の `_get_skin_cluster()` 実在検証を追加。
     - `bind_unweighted_meshes_to_joints()` で未使用中間シェイプ整理・子トランスフォーム一時退避（`TemporaryReparent`）・作成後の実在検証を追加し、`find_meshes_sharing_skeleton()` が途中の非ジョイントグループを通過して最上位ジョイントまで遡れるよう改善（Maya 2025 実機 8 テスト全 PASS 確認済み）。
+
+---
+
+### 11. ジョイント修正タブ機能拡張（LRA リアルタイム修正・Freeze Transformations・単体ミラー）＆ `model_edit_window.py` 分割
+
+- **タブ名称の変更 ＆ ローカル回転軸（LRA）リアルタイム修正（子ボーン固定）**
+  - 対象：`Contents/scripts/siweighteditor_improve/tools/rig_cleanup_helper.py`、`Contents/scripts/siweighteditor_improve/tools/model_edit/joint_edit_tab.py`
+  - 内容：
+    - 従来の「ジョイント整理 / Orient」タブの表示名を **「ジョイント修正」**（英語：`Joint Edit`）へ変更。
+    - `_capture_direct_children_world_state()` / `_restore_direct_children_world_state()` を整備し、親ジョイントのローカル軸回転時に直下の子ノード（`rotate=0` の子ジョイント・`rotate!=0` の子ジョイント・非ジョイント子トランスフォームすべて）のワールド位置・ワールド回転を厳密維持するよう強化。
+    - `capture_joint_local_axis_snapshot()` / `apply_joint_local_axis_delta()` を追加。ドラッグ開始時の基準姿勢から毎回厳密計算する方式により往復ドラッグでも丸め誤差が蓄積せず、**X / Y / Z リアルタイム回転スライダー（`-180° ～ +180°`）・角度入力・クイック角度ボタン（`-90° / -45° / +45° / +90° / 180°`）** を単一 Undo チャンクで操作可能にした。
+    - 選択ジョイントの `jointOrient` 現在値表示・直接設定／0 リセット（`set_joint_orient_keeping_children()`）、調整中 LRA 自動表示・選択 LRA 表示切替、および Maya 標準のコンポーネント＋Local Rotation Axes＋回転ツールへのワンクリック切替を実装。
+
+- **`Freeze Transformations`（`Rotate` / `Joint orient` 選択式・子ボーン固定）**
+  - 対象：`Contents/scripts/siweighteditor_improve/tools/rig_cleanup_helper.py`、`Contents/scripts/siweighteditor_improve/tools/model_edit/joint_edit_tab.py`
+  - 内容：
+    - `freeze_joint_transformations_keeping_children()` を新設し、Maya 標準の `Freeze Transformations Options` に準じた **`Rotate` チェック（初期 ON）**・**`Joint orient` チェック（初期 OFF）**・実行ボタンを LRA パネルへ配置。
+    - `Rotate` のみ ON（`rotate` / `rotateAxis` を `jointOrient` へ焼き込み）、`Joint orient` のみ ON（`jointOrient` を `0` 化・`rotate` 維持）、両方 ON（`rotate` / `rotateAxis` / `jointOrient` すべて `0` 化）の 3 パターンすべてを子ボーン不動・単一 Undo チャンクで実行可能にした。
+
+- **選択ボーンのみのミラージョイント（子階層非複製・既存キーフレーム一時保存＆再書込）**
+  - 対象：`Contents/scripts/siweighteditor_improve/tools/rig_cleanup_helper.py`、`Contents/scripts/siweighteditor_improve/tools/model_edit/joint_edit_tab.py`
+  - 内容：
+    - `mirror_selected_joints_only()` を新設。単体の一時ジョイントへ Maya 標準 `cmds.mirrorJoint` を適用（Undo 非汚染）して正確なミラー後ワールド位置・回転行列を算出し、対称面（`YZ / XY / XZ`）× ミラー方式（`Behavior / Orientation`）の全 6 モードで Maya 標準と行列一致する動作を実現。
+    - 反対側ボーンが未作成の場合は **子階層を複製せず単体ジョイントのみ新規作成**（対応する反対側親ボーンへ自動ペアレント）。
+    - 反対側ボーンが **既に存在する場合**（「既存の反対側ボーンへ反映」ON 時）は、`autoKeyframe` を一時停止した上でミラー先ボーンおよび直下子ジョイントのキーフレーム（`translate` / `rotate` / `scale` の時刻・値・タンジェント・インフィニティ設定）を `snapshot_joints_keyframes_exact()` で一時保存（JSON バックアップも保存）し、ミラー反映＆子ボーン不動復元を実行してからキーフレームをそのまま再書込（`translate` キーは移動差分を反映して座標巻き戻りを防止）してポージングを保護（単一 Undo 対応）。
+
+- **`model_edit_window.py` のモジュール分割リファクタリング（保守性向上）**
+  - 対象：`Contents/scripts/siweighteditor_improve/tools/model_edit_window.py`、`Contents/scripts/siweighteditor_improve/tools/model_edit/`（新規 8 ファイル）
+  - 内容：
+    - 約 6,358 行まで肥大化していた `tools/model_edit_window.py` を、`editor/` と同じ **Mixin ＋ ファサード構成** へ分割（既存公開関数 23 件・`ModelEditWindow` メソッド 104 件・ホットリロード・外部テスト互換をそのまま維持）：
+      - `tools/model_edit_window.py`（439 行）：既存互換ファサード（`TAB_VISIBILITY`・`ModelEditLogWindow`・`ModelEditWindow` 共通ライフサイクル／ログ／タブ表示切替・サブモジュールリロード・コア関数再エクスポート）
+      - `tools/model_edit/core.py`（790 行）：JSON 退避・復元・補間・記憶ジョイントキャッシュ・メッシュ／スキンクラスタ解決・再バインドコア処理
+      - `tools/model_edit/model_bone_tab.py`（1,118 行）：`ModelBoneTabMixin`（モデル / ボーン修正タブ）
+      - `tools/model_edit/bind_mirror_tab.py`（739 行）：`BindMirrorTabMixin`（バインド / ミラー＆コピー タブ）
+      - `tools/model_edit/joint_edit_tab.py`（1,528 行）：`JointEditTabMixin`（ジョイント修正タブ）
+      - `tools/model_edit/joint_inspect_tab.py`（537 行）：`JointInspectTabMixin`（ジョイント診断 / 調整タブ）
+      - `tools/model_edit/ref_joint_tab.py`（1,007 行）：`RefJointTabMixin`（リファレンス軸上書きタブ）
+      - `tools/model_edit/cleanup_tab.py`（356 行）：`CleanupTabMixin`（メッシュ / シーンクリーンアップタブ）
+    - 分割後に Maya 2025 実機テスト（シンボル欠落ゼロ・2 回連続リロード・AST 未定義グローバルゼロ・モデル修正 8 件・LRA／Freeze／単体ミラー 7 件）および Maya 2025 / 2026 / 2027 全 46 ファイル構文チェック（エラー 0 / 警告 0）をすべて通過確認済み。
