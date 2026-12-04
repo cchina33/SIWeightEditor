@@ -25,6 +25,10 @@ from .model_edit import joint_edit_tab
 from .model_edit import joint_inspect_tab
 from .model_edit import ref_joint_tab
 from .model_edit import cleanup_tab
+from .pose_model_edit import math_utils as pose_math_utils
+from .pose_model_edit import storage as pose_storage
+from .pose_model_edit import core as pose_core
+from .pose_model_edit import pose_edit_tab
 
 _reload(rig_cleanup_helper)
 _reload(reference_joint_helper)
@@ -39,6 +43,10 @@ _reload(joint_edit_tab)
 _reload(joint_inspect_tab)
 _reload(ref_joint_tab)
 _reload(cleanup_tab)
+_reload(pose_math_utils)
+_reload(pose_storage)
+_reload(pose_core)
+_reload(pose_edit_tab)
 
 from ..qt import *
 from .model_edit.core import (
@@ -117,11 +125,38 @@ from .model_edit.joint_edit_tab import JointEditTabMixin
 from .model_edit.joint_inspect_tab import JointInspectTabMixin
 from .model_edit.ref_joint_tab import RefJointTabMixin
 from .model_edit.cleanup_tab import CleanupTabMixin
+from .pose_model_edit.storage import (
+    POSE_DATA_DIR_NAME,
+    POSE_MEMORY_PREFIX,
+    RECORD_ID_ATTR,
+    BACKUP_FOR_ID_ATTR,
+    BACKUP_GROUP_NAME,
+    _get_pose_storage_dir,
+    active_pose_storage_dir,
+    is_pose_memory_path,
+    get_pose_memory_records,
+    clear_pose_memory_records,
+    list_all_pose_records,
+    register_scene_callbacks as register_pose_scene_callbacks,
+    unregister_scene_callbacks as unregister_pose_scene_callbacks,
+    sync_pose_record_with_scene,
+)
+from .pose_model_edit.core import (
+    detect_other_deformers,
+    check_bind_pose_mismatch,
+    check_base_joint_pose_drift,
+    check_pose_symmetry,
+    start_pose_edit_for_mesh,
+    finish_pose_edit_and_restore,
+    discard_pose_edit_and_restore,
+)
+from .pose_model_edit.pose_edit_tab import PoseEditTabMixin
 
 
 # 各タブの表示・非表示設定（True: 表示 / False: 非表示）
 TAB_VISIBILITY = {
     "model_bone": True,      # モデル / ボーン修正
+    "pose_edit": True,       # ポーズモデル修正
     "bind_mirror": True,     # バインド / ミラー＆コピー
     "joint_orient": True,    # ジョイント修正
     "joint_inspect": False,  # ジョイント診断 / 調整
@@ -200,6 +235,7 @@ class ModelEditLogWindow(qt.SubWindow):
 
 class ModelEditWindow(
     ModelBoneTabMixin,
+    PoseEditTabMixin,
     BindMirrorTabMixin,
     JointEditTabMixin,
     JointInspectTabMixin,
@@ -226,6 +262,7 @@ class ModelEditWindow(
         self.resize(650, 645)
 
         self._records = []
+        self._pose_records = []
         self._joint_issues = []
         self._log_entries = []
         self._saved_frame = None
@@ -250,8 +287,12 @@ class ModelEditWindow(
         self._init_ui()
         self._update_cached_joint_ui()
         self.reload_record_list()
+        self.reload_pose_record_list()
+        register_pose_scene_callbacks()
         self._weight_mod_listener = self._update_memory_only_checkbox_state
         register_weight_modified_listener(self._weight_mod_listener)
+        self._pose_weight_mod_listener = self._update_pose_memory_only_checkbox_state
+        register_weight_modified_listener(self._pose_weight_mod_listener)
         self._install_radius_selection_job()
         self._sync_radius_from_selection()
         self._sync_lra_from_selection()
@@ -273,6 +314,11 @@ class ModelEditWindow(
                 "model_bone",
                 self._build_model_bone_tab(),
                 lang.Lang(en="Model / Bone Edit", ja=u"モデル / ボーン修正").output(),
+            ),
+            (
+                "pose_edit",
+                self._build_pose_edit_tab(),
+                lang.Lang(en="Pose Model Edit", ja=u"ポーズモデル修正").output(),
             ),
             (
                 "bind_mirror",
@@ -392,6 +438,16 @@ class ModelEditWindow(
             except Exception:
                 pass
             self._weight_mod_listener = None
+        if getattr(self, "_pose_weight_mod_listener", None) is not None:
+            try:
+                unregister_weight_modified_listener(self._pose_weight_mod_listener)
+            except Exception:
+                pass
+            self._pose_weight_mod_listener = None
+        try:
+            unregister_pose_scene_callbacks()
+        except Exception:
+            pass
         if self.log_window is not None:
             try:
                 self.log_window.close()

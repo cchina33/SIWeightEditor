@@ -2,13 +2,13 @@
 
 `README.md` に記載されている全機能を対象に、**Maya 2025〜2027（Python 3.11〜3.13 / PySide6・Qt6 / Maya 2022+ デフォーマ仕様）** での互換性・不具合を検証し、実施した修正および機能拡張の内容をまとめた一覧です。
 
-### マルチバージョン検証環境（全 46 スクリプト構文＆警告ゼロ確認済み）
+### マルチバージョン検証環境（全 50 スクリプト構文＆警告ゼロ確認済み）
 
 | Maya バージョン | Python | PySide6 / Qt6 | 構文エラー / 警告 | 備考 |
 | :--- | :--- | :--- | :---: | :--- |
-| **Maya 2025** | `3.11.4` | `6.5.3` | **0 / 0** | 全 46 `.py` ファイル確認済み・実機自動テスト（モデル修正 8 件・LRA／Freeze／単体ミラー 7 件・分割整合性監査）全 PASS |
-| **Maya 2026** | `3.11.9` | `6.5.3` | **0 / 0** | 全 46 `.py` ファイル確認済み |
-| **Maya 2027** | `3.13.9` | `6.8.3` | **0 / 0** | 全 46 `.py` ファイル構文・主要機能スモークテスト・フォーク元共存起動確認済み |
+| **Maya 2025** | `3.11.4` | `6.5.3` | **0 / 0** | 全 50 `.py` ファイル確認済み・実機自動テスト（モデル修正 8 件・LRA／Freeze／単体ミラー 7 件・ポーズモデル修正 19 件・スライダー負荷対策・分割整合性監査）全 PASS |
+| **Maya 2026** | `3.11.9` | `6.5.3` | **0 / 0** | 全 50 `.py` ファイル確認済み・ポーズモデル修正 19 件テスト全 PASS |
+| **Maya 2027** | `3.13.9` | `6.8.3` | **0 / 0** | 全 50 `.py` ファイル構文・主要機能スモークテスト・ポーズモデル修正 19 件テスト全 PASS・フォーク元共存起動確認済み |
 
 ---
 
@@ -155,6 +155,8 @@ Maya 2025 互換化に続き、実務運用で発生した不具合の解消お�
 | **ツールバー / Remap UI 改善** | 追加機能ボタンを `+View`（表示系）と `+Win`（ウィンドウ系）へ分離・色分け、Bone Weight Remap 上部ガイド追加 | `editor/ui_builder.py`, `tools/bone_remap_window.py` |
 | **ジョイント修正タブ拡張** | タブ名を「ジョイント修正」へ改称、LRA リアルタイム修正（子ボーン固定）、`Freeze Transformations`（`Rotate` / `Joint orient` 選択式）、選択ボーンのみミラージョイント（既存反対側ボーンのキー退避＆再書込対応） | `tools/rig_cleanup_helper.py`, `tools/model_edit/joint_edit_tab.py` |
 | **Model Edit モジュール分割** | 約 6,358 行の `model_edit_window.py` を `tools/model_edit/` パッケージ（コア＋6 タブ Mixin）＋ファサードへ分割し保守性を向上 | `tools/model_edit_window.py`, `tools/model_edit/*` |
+| **ポーズモデル修正タブ新設** | ポージング状態（例：190F）のまま頂点・トポロジを修正して Aポーズ（0F）へハイブリッド逆算復元＆再バインドする専用タブおよびパッケージを新設（Maya 2025〜2027 全 19 項目テスト PASS） | `tools/pose_model_edit/*`, `tools/model_edit_window.py`, `editor/view_controller.py` |
+| **スライダー高負荷・クラッシュ修正** | モデル修正＆再バインド後にウェイト調整スライダーが重くなり大きく動かすとクラッシュする不具合（毎ティック JSON 全件読込＋PySide6 `lambda` 接続）を解消 | `tools/model_edit/core.py`, `tools/model_edit/model_bone_tab.py`, `tools/pose_model_edit/*`, `editor/*` |
 
 ---
 
@@ -429,3 +431,37 @@ Maya 2025 互換化に続き、実務運用で発生した不具合の解消お�
     - **安全ガード ①（JSON 未保存時）**：`has_any_disk_json_backup()` により有効なウェイト JSON が 1 件も保存されていない場合はチェックを自動 OFF ＆ 無効化。
     - **安全ガード ②（ウェイト 1 箇所でも調整時）**：`om_bake_skin_weight()`（メインエディタ全ウェイト編集・Remap）および `_apply_vertex_weights_undoable()`（ミラー・コピー・安全バインド・ウェイト無しバインド）から `mark_weights_modified()` を即時通知して開いているウィンドウのチェックを自動 OFF ＆ 無効化。さらに Maya 標準ペイントツール等の外部変更や未保存メッシュに備え、開始直前に `has_mesh_weights_changed_since_json()` で OpenMaya 実値比較（許容誤差 `1e-5`）を行い、1 頂点でも差分があれば自動で JSON 保存へフォールバック（次回 JSON 保存完了時に `clear_weights_modified()` で再有効化）。
     - Maya 2025 実機 4 テスト（ディスク書き込みゼロ検証・メモリ Combine・1 頂点外部変更検知・二重リロード維持）および全 46 ファイルの Maya 2025（Python 3.11.4）/ Maya 2026（Python 3.11.9）/ Maya 2027（Python 3.13.9）構文エラー 0・警告 0 を確認済み。
+
+---
+
+### 13. ポーズモデル修正タブ新設（Aポーズ逆算復元）＆ スライダー高負荷・クラッシュ修正
+
+- **ポーズモデル修正専用パッケージ＆新規タブ（`TAB_VISIBILITY["pose_edit"] = True`）の実装**
+  - 対象：`Contents/scripts/siweighteditor_improve/tools/pose_model_edit/`（`__init__.py`、`math_utils.py`、`storage.py`、`core.py`、`pose_edit_tab.py` 新規）、`Contents/scripts/siweighteditor_improve/tools/model_edit_window.py`、`Contents/scripts/siweighteditor_improve/editor/view_controller.py`
+  - 内容：
+    - ポージング状態（例：190 フレーム）のままスキニング済みモデルを修正し、基準 Aポーズフレーム（デフォルト `0F`）へ直接逆算復元＆再バインドできる新規タブ **「ポーズモデル修正（Pose Model Edit）」** を専用パッケージ構成で実装。
+    - **数理・探索コア（`math_utils.py`）**：
+      - 3×3 Jacobi SVD による条件数判定付きハイブリッド逆変換（正常な肘内側 $\sigma_{\min} \in [0.2, 0.5]$ は厳密逆行列 $\mathbf{L}^{-1}$ で拡大クランプせず高精度復元、180°折り畳み特異点のみ Tikhonov 正則化＋拡大率上限クランプ $R_{\max} = 10.0 / \max(\sigma_{\max}, 10^{-3})$ へ自動切替）。
+      - float32 ULP 基準の未移動判定（遠方微小メッシュ対応）、UV シーム重複頂点の法線内積→インデックス近接タイブレーク付き空間ハッシュ、および近接対向サーフェス誤吸着防止（法線整合優先＋両面薄板フォールバック）を備えた `PoseSurfaceMatcher` を実装。
+    - **保存・バックアップ・追跡（`storage.py`）**：
+      - 専用保存ディレクトリ（`siweighteditor_improve_pose_edit`）、RAM 保持（`pose_memory://`）、シーン保存直前の自動退避（`MSceneMessage.kBeforeSave`・モジュールリロード時の二重登録防止付き）、シーン内非表示 0F バックアップグループ（`|_siwe_pose_edit_backup_grp`）、リネーム・親子移動追跡属性（`siwePoseRecordId`・複製による ID 重複検出）、および開始後 Undo を検知する自己同期（`sync_pose_record_with_scene`）を実装。
+    - **ハイブリッド逆スキニング・属性復元コア（`core.py`）**：
+      - すべての座標・法線・行列・`bindPreMatrix` 読み書きを OpenMaya API 2.0（内部 cm 統一）へ統一し、シーン単位変更（cm / m）による誤差ゼロを実現。
+      - パターン A（厳密トポロジ一致）では LBS の厳密逆変換に加え、Dual Quaternion / Weight Blended に対して Maya 標準 `cmds.invertShape`（`ensure_invert_shape_loaded()` で未ロード時のみ `invertShape` プラグインを自動ロード）を実行。
+      - パターン B（押し出し・エッジ追加・面削除・同頂点数エッジフリップ）では DAG・Outliner を一切汚さない純粋インメモリ `om2.MFnMeshData` 上で近接サーフェス探索＆重心座標補間＋`maxInfluences` 刈り込み＆合計 1.0 正規化を実行し、DQ / Weight Blended 時は順方向再評価で近似残差を計測・ログ通知。
+      - UV・複数マテリアル・カラーセット・ロック法線（`deformUserNormals` ON 時は未修正頂点をバックアップから直送・移動頂点は転置 $\mathbf{L}^T$ 逆変換・新規頂点は解除）・Weight Blended `blendWeights`・`envelope`・ジョイント `liw` ロックを復元し、変更頂点のみのウェイトスムースおよび破棄復元（`discard_pose_edit_and_restore`）に対応。
+    - **実機クラッシュ対策・UX 安全性（`pose_edit_tab.py` / `view_controller.py`）**：
+      - Maya 2025 の複数 Outliner 環境で `SharedUI.dll TdagOutliner::useThisObject` クラッシュを誘発していた `cmds.flushUndo()` を廃止し、単一 Undo チャンク化・`cmds.selectMode(object=True)`・インメモリ `MFnMeshData` 化・Outliner ロック解除後のバックアップ削除へ改善。
+      - ステップ 1「選択メッシュでポーズ修正開始」実行前に、未保存変更がある（または未命名の）シーンでは事前保存を促す確認ダイアログ（`シーンを保存して続行 / 保存せず続行 / キャンセル`）を表示するよう実装。
+      - `open_model_edit_window()` で新規にモデル修正ウィンドウを開く際の自動モジュールリロードを追加。
+    - **検証結果**：全 50 `.py` ファイルの構文＆禁止語監査 PASS、および **Maya 2025（Python 3.11.4）・Maya 2026（Python 3.11.9）・Maya 2027（Python 3.13.9）** 全 3 バージョンで自動テスト 19 項目（テスト 0〜18）**19 / 19 PASSED**（LBS・DQ パターン A 往復誤差 `4.92e-07`）を確認済み。
+
+- **モデル修正・再バインド後のウェイト調整スライダー高負荷＆クラッシュ（`ACCESS_VIOLATION`）の修正**
+  - 対象：`Contents/scripts/siweighteditor_improve/tools/model_edit/core.py`、`Contents/scripts/siweighteditor_improve/tools/model_edit/model_bone_tab.py`、`Contents/scripts/siweighteditor_improve/tools/pose_model_edit/storage.py`、`Contents/scripts/siweighteditor_improve/tools/pose_model_edit/pose_edit_tab.py`、`Contents/scripts/siweighteditor_improve/editor/ui_builder.py`、`Contents/scripts/siweighteditor_improve/editor/weight_ops.py`、`Contents/scripts/siweighteditor_improve/editor/view_controller.py`
+  - 原因：
+    - スライダー 1 刻みごとに `om_bake_skin_weight()` → `mark_weights_modified()` が無条件でリスナーを発火し、`has_any_disk_json_backup()` / `has_any_pose_disk_json()` が保存フォルダ内の全巨大ウェイト JSON ファイルを毎ティック `json.load()` していたため、モデル修正・バインド後に極端に重くなっていた。
+    - さらに `weight_input_sld.valueChanged` へのインライン `lambda` 接続とドラッグ中 `refresh_table_view()` での `setFocus()` / `clearFocus()` 連打が重なり、大きくドラッグした際に `QAbstractSlider::setValue` → `PySide::SignalManager` → `python311.dll (_PyObject_MakeTpCall)` で `ACCESS_VIOLATION (0xFFFFFFFF)` クラッシュが発生していた。
+  - 修正内容：
+    - `mark_weights_modified()` を状態変化時（初回 `False → True`）のみ通知する設計へ変更し、`_notify_weight_modified_listeners()` に破棄済み Qt オブジェクト（`shiboken.isValid`）の自動スキップ＆除去ガードを追加。
+    - `_update_memory_only_checkbox_state()` / `_update_pose_memory_only_checkbox_state()` で `is_weights_modified()` が `True` の場合はディスク走査を一切行わず即時無効化するよう変更し、`has_any_disk_json_backup()` / `has_any_pose_disk_json()` も 1 件目の有効ファイル確認で即終了するよう高速化。
+    - `weight_input_sld.valueChanged` をインライン `lambda` から名前付きスロット `_on_weight_slider_value_changed(self, _value=None)` へ統合し、`calc_cell_value()` に再入防止ガードを追加。スライダードラッグ中の `refresh_table_view()` はフォーカスを奪わず `viewport().update()` のみで軽量再描画するよう改善（Maya 2025 実機検証：大容量 JSON 5 件配置下で 500 回連続 `mark_weights_modified()` が `0.101 ms`・通知 1 回のみを確認済み）。

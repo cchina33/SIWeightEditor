@@ -134,11 +134,30 @@ def save_record_payload(rec_path, payload):
     return rec_path
 
 
+def _is_callback_owner_alive(callback):
+    """コールバックの所有オブジェクトが破棄済み Qt ウィジェットでないか判定する。"""
+    owner = getattr(callback, "__self__", None)
+    if owner is None:
+        return True
+    try:
+        from ... import qt
+        shiboken_mod = getattr(qt, "shiboken", None)
+        if shiboken_mod is not None and hasattr(shiboken_mod, "isValid"):
+            # Qt ラッパーオブジェクトのみ生存チェックする（通常 Python オブジェクトは対象外）
+            if hasattr(owner, "metaObject") or hasattr(owner, "objectName"):
+                return bool(shiboken_mod.isValid(owner))
+    except Exception:
+        pass
+    return True
+
+
 def _notify_weight_modified_listeners():
-    """登録済みの UI リスナーへウェイト変更状態の変化を通知する。"""
+    """登録済みの UI リスナーへウェイト変更状態の変化を安全に通知する。"""
     listeners = _get_weight_modified_listeners()
     alive = []
     for cb in list(listeners):
+        if not _is_callback_owner_alive(cb):
+            continue
         try:
             cb()
             alive.append(cb)
@@ -152,6 +171,8 @@ def register_weight_modified_listener(callback):
     if not callable(callback):
         return
     listeners = _get_weight_modified_listeners()
+    # 既に破棄済みの古いリスナーがあれば登録時に掃除する
+    listeners[:] = [cb for cb in listeners if _is_callback_owner_alive(cb)]
     if callback not in listeners:
         listeners.append(callback)
 
@@ -163,11 +184,14 @@ def unregister_weight_modified_listener(callback):
 
 
 def mark_weights_modified(reason=""):
-    """ウェイト値が調整されたことを記録し、開いている UI のメモリ保持チェックを即時無効化する。"""
+    """ウェイト値が調整されたことを記録し、状態変化時のみ UI リスナーへ通知する。"""
     st = _get_weight_dirty_state()
+    was_dirty = bool(st.get("dirty", False))
     st["dirty"] = True
     st["reason"] = str(reason or "")
-    _notify_weight_modified_listeners()
+    # 既に dirty 状態なら毎回通知してディスク確認・UI 再描画を繰り返さない
+    if not was_dirty:
+        _notify_weight_modified_listeners()
 
 
 def clear_weights_modified():
@@ -215,8 +239,28 @@ def list_disk_json_backup_paths(storage_dir=None):
 
 
 def has_any_disk_json_backup(storage_dir=None):
-    """有効なディスク JSON バックアップが 1 件以上保存されているか返す。"""
-    return len(list_disk_json_backup_paths(storage_dir=storage_dir)) > 0
+    """有効なディスク JSON バックアップが 1 件以上保存されているか返す（1 件見つけた時点で即終了）。"""
+    target_dir = storage_dir if storage_dir is not None else _active_storage_dir()
+    if not target_dir or not os.path.isdir(target_dir):
+        return False
+    for fname in sorted(os.listdir(target_dir)):
+        if (
+            not fname.lower().endswith(".json")
+            or fname == LAST_JOINT_CACHE_FILENAME
+            or fname == MODEL_EDIT_PREFS_FILENAME
+        ):
+            continue
+        full_p = os.path.join(target_dir, fname)
+        if not os.path.isfile(full_p):
+            continue
+        try:
+            with open(full_p, "r") as fp:
+                data = json.load(fp)
+            if isinstance(data, dict) and ("weights" in data) and ("influences" in data):
+                return True
+        except Exception:
+            continue
+    return False
 
 
 def find_disk_json_for_mesh(mesh_long, storage_dir=None):

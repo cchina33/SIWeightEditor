@@ -1147,6 +1147,13 @@ class EditorWeightOpsMixin(object):
         finally:
             self.weight_input.blockSignals(False)
 
+    def _on_weight_slider_value_changed(self, _value=None):
+        """スライダー値変更時の名前付きスロット（PySide6 の lambda 経由クラッシュを防止）。"""
+        if getattr(self, 'closed_flag', False):
+            return
+        self.change_from_sld()
+        self.calc_cell_value(from_slider=True)
+
     def change_from_spinbox(self):
         mul_num = 10.0 ** state.FLOAT_DECIMALS
         self.weight_input_sld.blockSignals(True)
@@ -1263,8 +1270,11 @@ class EditorWeightOpsMixin(object):
     # 入力値をモードに合わせてセルの値と合算、セルに値を戻す
     caluc_times = 0
     editing_count = 0
+    _in_calc_cell_value = False
     @timer
     def calc_cell_value(self, from_spinbox=False, from_input_box=False, from_slider=False):
+        if getattr(self, '_in_calc_cell_value', False):
+            return
         self.from_spinbox = from_spinbox
         wheel_flag = bool(getattr(self.weight_input, 'wheel_flag', False))
 
@@ -1296,6 +1306,7 @@ class EditorWeightOpsMixin(object):
             self._applying_spinbox = True
             self.key_pressed = False
 
+        self._in_calc_cell_value = True
         try:
             # ウィンドウが非アクティブの場合はアクティブにする（Qt6 互換の activateWindow を使用）
             if not self.isActiveWindow():
@@ -1412,6 +1423,7 @@ class EditorWeightOpsMixin(object):
             self.counter.count(string='Refresh UI :')
             self.counter.lap_print(print_flag=state.COUNTER_PRINT, window=self)
         finally:
+            self._in_calc_cell_value = False
             if from_spinbox:
                 self._applying_spinbox = False
 
@@ -1766,6 +1778,7 @@ class EditorWeightOpsMixin(object):
                 changed_rows.add(row)
 
         if not changed_rows:
+            self.refresh_table_view()
             return
 
         self.update_rows = changed_rows

@@ -1073,9 +1073,8 @@ class EditorUIBuilderMixin(object):
         self.weight_input.editingFinished.connect(lambda : self.calc_cell_value(from_spinbox=True))
         self.weight_input.focused.connect(lambda : self.store_keypress(False))
         self.weight_input.keypressed.connect(lambda : self.store_keypress(True))
-        self.weight_input_sld.valueChanged.connect(self.change_from_sld)
         self.weight_input_sld.sliderPressed.connect(self.sld_pressed)
-        self.weight_input_sld.valueChanged.connect(lambda : self.calc_cell_value(from_slider=True))
+        self.weight_input_sld.valueChanged.connect(self._on_weight_slider_value_changed)
         self.weight_input_sld.sliderReleased.connect(self.sld_released)
         
         tip = lang.Lang(en='Clear cell selection and spin box value', 

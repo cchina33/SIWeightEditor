@@ -594,8 +594,14 @@ class ModelBoneTabMixin(object):
         """ディスク JSON の存在有無とウェイト変更状態に応じてメモリ保持チェックの有効状態を制御する。"""
         if not hasattr(self, "memory_only_chk"):
             return
-        has_disk = has_any_disk_json_backup()
+        shiboken_mod = getattr(qt, "shiboken", None)
+        if shiboken_mod is not None and hasattr(shiboken_mod, "isValid"):
+            if (not shiboken_mod.isValid(self)) or (not shiboken_mod.isValid(self.memory_only_chk)):
+                return
+
+        # ウェイト変更済みならディスク JSON 走査をスキップして即時無効化する
         dirty = is_weights_modified()
+        has_disk = True if dirty else has_any_disk_json_backup()
         can_use = bool(has_disk and (not dirty))
 
         self._syncing_memory_chk = True
@@ -608,18 +614,18 @@ class ModelBoneTabMixin(object):
         finally:
             self._syncing_memory_chk = False
 
-        if not has_disk:
-            self.memory_only_chk.setToolTip(
-                lang.Lang(
-                    en="Disabled: Save at least one JSON backup first to prevent data loss.",
-                    ja=u"選択不可：事故防止のため、1 度以上 JSON バックアップを保存してから使用できます。",
-                ).output()
-            )
-        elif dirty:
+        if dirty:
             self.memory_only_chk.setToolTip(
                 lang.Lang(
                     en="Disabled: Weight value(s) were modified. Run Step 1 with JSON save once to re-enable.",
                     ja=u"選択不可：ウェイト値が調整されたため無効です。次回 1 度 JSON 保存を行うと再び選択できます。",
+                ).output()
+            )
+        elif not has_disk:
+            self.memory_only_chk.setToolTip(
+                lang.Lang(
+                    en="Disabled: Save at least one JSON backup first to prevent data loss.",
+                    ja=u"選択不可：事故防止のため、1 度以上 JSON バックアップを保存してから使用できます。",
                 ).output()
             )
         else:

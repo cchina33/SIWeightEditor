@@ -1147,11 +1147,22 @@ class EditorViewControllerMixin(object):
             try:
                 if win.isVisible():
                     win.reload_record_list()
+                    if hasattr(win, 'reload_pose_record_list'):
+                        win.reload_pose_record_list()
                     win.raise_()
                     win.activateWindow()
                     return
             except Exception:
                 self.model_edit_window = None
+
+        try:
+            try:
+                from importlib import reload as _reload
+            except ImportError:
+                from imp import reload as _reload
+            _reload(model_edit_window)
+        except Exception:
+            pass
 
         self.model_edit_window = model_edit_window.ModelEditWindow(self)
         self.model_edit_window.show()
@@ -1448,30 +1459,31 @@ class EditorViewControllerMixin(object):
         self.get_set_skin_weight(show_dict=self.show_dict, show_bad=True)
         
 
-    #ビューの状態を更新する
+    # ビューの状態を更新する
     def refresh_table_view(self):
-        #フォーカス移してテーブルの状態を更新する
-        self.view_widget.setFocus()
-        self.view_widget.clearFocus()
-        self.view_widget.setFocus()
-        #self.setFocus()
-        #self.clearFocus()
-        #縦ヘッダーを取得
+        is_slider_drag = bool(getattr(self, 'change_flag', False))
+        if is_slider_drag:
+            # スライダードラッグ中はフォーカスを奪わず軽量にテーブル描画のみ更新する
+            try:
+                vp = self.view_widget.viewport()
+                if vp is not None:
+                    vp.update()
+            except Exception:
+                pass
+        else:
+            # 通常操作時はフォーカス更新と縦ヘッダー行表示を同期する
+            self.view_widget.setFocus()
+            self.view_widget.clearFocus()
+            self.view_widget.setFocus()
         header = self.view_widget.verticalHeader()
-        #ヘッダーの数だけセクション（行の頭）の状態をアップデートする
         for i in range(header.count()):
             header.updateSection(i)
-        '''
-        try:
-            self.weight_model.reset()
-        except:
-            pass
-        '''
-        if hasattr(self, 'joint_hl_but') and self.joint_hl_but.isChecked():
-            self.hilite_joints()
-        if hasattr(self, 'used_joint_vis_but') and self.used_joint_vis_but.isChecked():
-            self.update_used_joint_visibility()
-        self.update_bone_visualizer()
-        self.update_bone_remap_window()
-        self.update_joint_search_dialog()
-        self.update_bone_picker_window()
+        if not is_slider_drag:
+            if hasattr(self, 'joint_hl_but') and self.joint_hl_but.isChecked():
+                self.hilite_joints()
+            if hasattr(self, 'used_joint_vis_but') and self.used_joint_vis_but.isChecked():
+                self.update_used_joint_visibility()
+            self.update_bone_visualizer()
+            self.update_bone_remap_window()
+            self.update_joint_search_dialog()
+            self.update_bone_picker_window()
