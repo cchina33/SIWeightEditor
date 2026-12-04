@@ -251,7 +251,7 @@ class WeightEditorImproveWindow(
                     self.floating = save_data['floating']
                     self.area=save_data['area']
                     self.smooth_parcent = save_data['smooth_parcent']
-                    self.bone_vis = save_data.get('bone_vis', False)
+                    self.bone_vis = save_data.get('bone_vis', True)
                     self.bone_vis_lines = save_data.get('bone_vis_lines', True)
                     self.bone_vis_labels = save_data.get('bone_vis_labels', True)
                     self.bone_vis_dashed_tiny = save_data.get('bone_vis_dashed_tiny', True)
@@ -261,6 +261,21 @@ class WeightEditorImproveWindow(
                     self.joint_hilite_mode = save_data.get('joint_hilite_mode', 'heatmap')
                     self.used_joints = save_data.get('used_joints', False)
                     self.used_joints_mode = save_data.get('used_joints_mode', 'exact')
+                    saved_ver = int(save_data.get('ui_defaults_version', 1))
+                    if saved_ver < editor_state.UI_DEFAULTS_VERSION:
+                        # 旧バージョンの設定ファイルから移行する場合は初回のみ新しい標準初期値を適用する
+                        self.max_wt = 1
+                        self.digit = 3
+                        self.round = 3
+                        self.focus = True
+                        self.filter = True
+                        self.hilite_vtx = True
+                        self.bone_vis = True
+                        self.keep_bone = True
+                        self._needs_defaults_save = True
+                    else:
+                        self._needs_defaults_save = False
+                    self.ui_defaults_version = editor_state.UI_DEFAULTS_VERSION
                     return save_data
             except Exception as e:
                 save_data = self.init_save_data()
@@ -276,15 +291,15 @@ class WeightEditorImproveWindow(
         self.ph = 200
         self.sw = 440
         self.sh = 700
-        self.digit = 1
-        self.round = 1
-        self.hilite_vtx = False
+        self.digit = 3
+        self.round = 3
+        self.hilite_vtx = True
         self.lock = False
         self.focus = True
         self.mode = 0
         self.norm = True
         self.limit = 0
-        self.filter = False
+        self.filter = True
         self.no_limit = False
         self.over_wt = False
         self.under_wt = False
@@ -292,7 +307,7 @@ class WeightEditorImproveWindow(
         self.keep_mmi = False
         self.joint_tool = 0
         self.joint_hilite = False
-        self.max_wt = 100
+        self.max_wt = 1
         self.search_mode = 0
         self.darken_value = 150
         self.interactive = False
@@ -301,7 +316,7 @@ class WeightEditorImproveWindow(
         self.floating = True
         self.area = None
         self.smooth_parcent = 25
-        self.bone_vis = False
+        self.bone_vis = True
         self.bone_vis_lines = True
         self.bone_vis_labels = True
         self.bone_vis_dashed_tiny = True
@@ -311,26 +326,45 @@ class WeightEditorImproveWindow(
         self.joint_hilite_mode = 'heatmap'
         self.used_joints = False
         self.used_joints_mode = 'exact'
+        self.ui_defaults_version = editor_state.UI_DEFAULTS_VERSION
+        self._needs_defaults_save = True
         save_data = {}
         save_data['scriptjob'] = True
         save_data['dockable'] = False
         return save_data
+
+    def _save_ui_prefs_now(self):
+        """トグルボタンや表示単位の変更時に現在の設定を即座に JSON へ記録する。"""
+        if getattr(self, 'init_flag', False) or getattr(self, 'closed_flag', False):
+            return
+        if not hasattr(self, 'zero_darken') or not hasattr(self, 'docking_but'):
+            return
+        try:
+            self.save_window_data(display=False)
+        except Exception:
+            pass
         
     def save_window_data(self, display=True):
         if not os.path.exists(self.dir_path):
             os.makedirs(self.dir_path)
         save_data = {}
-        if self.isDockable() is True:
-            dock_dtrl = self.parent()
-            pos = dock_dtrl.mapToGlobal(QPoint(0, 0))
+        if getattr(self, 'init_flag', False):
+            save_data['pw'] = getattr(self, 'pw', 200)
+            save_data['ph'] = getattr(self, 'ph', 200)
+            save_data['sw'] = getattr(self, 'sw', 440)
+            save_data['sh'] = getattr(self, 'sh', 700)
         else:
-            pos = self.pos()
-        #print('check pos :', pos)
-        size = self.size()
-        save_data['pw'] = pos.x()
-        save_data['ph'] = pos.y()
-        save_data['sw'] = size.width()
-        save_data['sh'] = size.height()
+            if self.isDockable() is True:
+                dock_dtrl = self.parent()
+                pos = dock_dtrl.mapToGlobal(QPoint(0, 0))
+            else:
+                pos = self.pos()
+            #print('check pos :', pos)
+            size = self.size()
+            save_data['pw'] = pos.x()
+            save_data['ph'] = pos.y()
+            save_data['sw'] = size.width()
+            save_data['sh'] = size.height()
         save_data['hilite'] = self.highlite_but.isChecked()
         save_data['lock'] = self.lock_but.isChecked()
         save_data['focus'] = self.focus_but.isChecked()
@@ -356,7 +390,7 @@ class WeightEditorImproveWindow(
         save_data['floating'] = self.isFloating()
         save_data['area'] = self.dockArea()
         save_data['smooth_parcent'] = self.smooth_ratio_box.value()
-        save_data['bone_vis'] = self.bone_vis_but.isChecked() if hasattr(self, 'bone_vis_but') else False
+        save_data['bone_vis'] = self.bone_vis_but.isChecked() if hasattr(self, 'bone_vis_but') else True
         save_data['bone_vis_lines'] = getattr(self, 'bone_vis_lines', True)
         save_data['bone_vis_labels'] = getattr(self, 'bone_vis_labels', True)
         save_data['bone_vis_dashed_tiny'] = getattr(self, 'bone_vis_dashed_tiny', True)
@@ -366,6 +400,7 @@ class WeightEditorImproveWindow(
         save_data['joint_hilite_mode'] = getattr(self, 'joint_hilite_mode', 'heatmap')
         save_data['used_joints'] = self.used_joint_vis_but.isChecked() if hasattr(self, 'used_joint_vis_but') else False
         save_data['used_joints_mode'] = getattr(self, 'used_joints_mode', 'exact')
+        save_data['ui_defaults_version'] = editor_state.UI_DEFAULTS_VERSION
         with open(self.w_file, 'w') as f:
             json.dump(save_data, f)
             

@@ -103,8 +103,11 @@ class EditorUIBuilderMixin(object):
         self.highlite_but.setChecked(self.hilite_vtx)
         self.show_but.clicked.connect(self.show_selected_cells)
         self.show_all_but.clicked.connect(self.show_all_cells)
+        self.focus_but.clicked.connect(self._save_ui_prefs_now)
         self.highlite_but.clicked.connect(self.reset_hilite)
+        self.highlite_but.clicked.connect(self._save_ui_prefs_now)
         self.filter_but.clicked.connect(lambda : self.get_set_skin_weight(filter=True))
+        self.filter_but.clicked.connect(self._save_ui_prefs_now)
         show_layout.addWidget(self.show_but)
         show_layout.addWidget(self.show_all_but)
         show_layout.addWidget(self.focus_but)
@@ -192,9 +195,11 @@ class EditorUIBuilderMixin(object):
         if MAYA_VER >= 2025:
             self.max_value_but_group.idClicked.connect(self.change_maximum_weight)
             self.max_value_but_group.idClicked.connect(self.change_max_decimal_digit)
+            self.max_value_but_group.idClicked.connect(lambda _id: self._save_ui_prefs_now())
         else:
             self.max_value_but_group.buttonClicked[int].connect(self.change_maximum_weight)
             self.max_value_but_group.buttonClicked[int].connect(self.change_max_decimal_digit)
+            self.max_value_but_group.buttonClicked[int].connect(lambda _id: self._save_ui_prefs_now())
 
         state.MAXIMUM_WEIGHT = self.max_wt
         state.set_maximum_weight(state.MAXIMUM_WEIGHT)
@@ -397,8 +402,9 @@ class EditorUIBuilderMixin(object):
             w_max=bone_vis_w, w_min=bone_vis_w, h_max=but_h, h_min=but_h,
             flat=True, hover=True, checkable=True, destroy_flag=True, tip=tip
         )
-        self.bone_vis_but.setChecked(getattr(self, 'bone_vis', False))
+        self.bone_vis_but.setChecked(getattr(self, 'bone_vis', True))
         self.bone_vis_but.clicked.connect(self.toggle_bone_visualizer)
+        self.bone_vis_but.clicked.connect(self._save_ui_prefs_now)
         self.bone_vis_but.rightClicked.connect(self.pop_bone_vis_menu)
         bone_visualizer.set_options(
             show_lines=getattr(self, 'bone_vis_lines', True),
@@ -420,6 +426,7 @@ class EditorUIBuilderMixin(object):
         )
         self.keep_bone_but.setChecked(getattr(self, 'keep_bone', True))
         self.keep_bone_but.clicked.connect(self.toggle_keep_bone)
+        self.keep_bone_but.clicked.connect(self._save_ui_prefs_now)
 
         improve_view_layout.addWidget(self.improve_view_tag)
         improve_view_layout.addWidget(self.joint_hl_but)
@@ -1291,6 +1298,12 @@ class EditorUIBuilderMixin(object):
         self.change_add_mode(id=self.mode)
         
         self.installEventFilter(self)
+        if getattr(self, '_needs_defaults_save', False):
+            self._needs_defaults_save = False
+            try:
+                self.save_window_data(display=False)
+            except Exception:
+                pass
         
     #PySide2以降でモディファイアの状態を正しく取得できないので自前フラグ管理
     shift_isPressed = False

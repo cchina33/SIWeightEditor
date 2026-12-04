@@ -2359,6 +2359,11 @@ def _apply_vertex_weights_undoable(mesh_node, skin_fn, vtx_indices, new_weights_
             org_node_weight_dict,
         )
         cmds.bakeSkinWeightImprove(rb=True, iu=False)
+        try:
+            from .model_edit import core as model_edit_core
+            model_edit_core.mark_weights_modified("WeightTool")
+        except Exception:
+            pass
         return
     except Exception:
         pass
@@ -2377,6 +2382,11 @@ def _apply_vertex_weights_undoable(mesh_node, skin_fn, vtx_indices, new_weights_
         om2.MIntArray(list(range(inf_count))),
         om2.MDoubleArray(flat_new),
     )
+    try:
+        from .model_edit import core as model_edit_core
+        model_edit_core.mark_weights_modified("WeightTool")
+    except Exception:
+        pass
 
 
 def compute_mirrored_weights_for_targets(

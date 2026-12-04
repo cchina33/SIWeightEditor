@@ -17,6 +17,8 @@ from . import rig_cleanup_helper
 from . import unweighted_bind_window
 from . import weight_mirror_copy_helper
 from .model_edit import core as model_edit_core
+from .model_edit import progress_dialog
+from .model_edit import combine_window
 from .model_edit import model_bone_tab
 from .model_edit import bind_mirror_tab
 from .model_edit import joint_edit_tab
@@ -29,6 +31,8 @@ _reload(reference_joint_helper)
 _reload(unweighted_bind_window)
 _reload(weight_mirror_copy_helper)
 _reload(model_edit_core)
+_reload(progress_dialog)
+_reload(combine_window)
 _reload(model_bone_tab)
 _reload(bind_mirror_tab)
 _reload(joint_edit_tab)
@@ -41,8 +45,38 @@ from .model_edit.core import (
     WEIGHT_EPSILON,
     DATA_DIR_NAME,
     LAST_JOINT_CACHE_FILENAME,
+    MODEL_EDIT_PREFS_FILENAME,
+    OLD_JSON_DIR_NAME,
+    COMBINE_SUFFIX,
+    MEMORY_RECORD_PREFIX,
+    is_memory_record_path,
+    normalize_record_key,
+    make_memory_record_key,
+    get_memory_records,
+    get_memory_payload,
+    set_memory_payload,
+    delete_memory_record,
+    clear_memory_records,
+    record_exists,
+    load_record_payload,
+    save_record_payload,
+    register_weight_modified_listener,
+    unregister_weight_modified_listener,
+    mark_weights_modified,
+    clear_weights_modified,
+    is_weights_modified,
+    get_weights_modified_reason,
+    list_disk_json_backup_paths,
+    has_any_disk_json_backup,
+    find_disk_json_for_mesh,
+    has_mesh_weights_changed_since_json,
+    capture_mesh_skin_payload,
+    export_mesh_skin_memory,
     _get_storage_dir,
     _get_last_joint_cache_path,
+    load_model_edit_prefs,
+    save_model_edit_prefs,
+    apply_maya_symmetry_setting,
     _save_last_seed_joints,
     _load_last_seed_joints,
     _clear_last_seed_joints,
@@ -64,7 +98,19 @@ from .model_edit.core import (
     _detach_and_freeze_for_modeling,
     _compute_restored_weights_by_surface,
     finish_modeling_and_restore,
+    make_combined_object_name,
+    make_combined_json_filename,
+    combine_meshes_preserving_info,
+    build_combined_skin_payload,
+    archive_json_files_to_old,
+    combine_editing_meshes_and_json,
 )
+from .model_edit.progress_dialog import (
+    ModelEditProgressDialog,
+    format_duration_mmss,
+    estimate_remaining_seconds,
+)
+from .model_edit.combine_window import CombineModelEditWindow
 from .model_edit.model_bone_tab import ModelBoneTabMixin
 from .model_edit.bind_mirror_tab import BindMirrorTabMixin
 from .model_edit.joint_edit_tab import JointEditTabMixin
@@ -200,9 +246,12 @@ class ModelEditWindow(
         self._lra_skinned_warned_joints = set()
         self.log_window = None
         self.unweighted_bind_window = None
+        self.combine_window = None
         self._init_ui()
         self._update_cached_joint_ui()
         self.reload_record_list()
+        self._weight_mod_listener = self._update_memory_only_checkbox_state
+        register_weight_modified_listener(self._weight_mod_listener)
         self._install_radius_selection_job()
         self._sync_radius_from_selection()
         self._sync_lra_from_selection()
@@ -337,6 +386,12 @@ class ModelEditWindow(
             self._lra_undo_open = False
             self._lra_drag_snapshot = None
         self._remove_radius_selection_job()
+        if getattr(self, "_weight_mod_listener", None) is not None:
+            try:
+                unregister_weight_modified_listener(self._weight_mod_listener)
+            except Exception:
+                pass
+            self._weight_mod_listener = None
         if self.log_window is not None:
             try:
                 self.log_window.close()
@@ -349,6 +404,12 @@ class ModelEditWindow(
             except Exception:
                 pass
             self.unweighted_bind_window = None
+        if self.combine_window is not None:
+            try:
+                self.combine_window.close()
+            except Exception:
+                pass
+            self.combine_window = None
         if self.editor is not None and getattr(self.editor, "model_edit_window", None) is self:
             self.editor.model_edit_window = None
         super(ModelEditWindow, self).closeEvent(event)

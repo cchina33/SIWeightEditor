@@ -20,8 +20,9 @@ TITLE = "SIWeightEditor Improve"
 WINDOW_OBJECT_NAME = "SIWeightEditorImprove"
 BAKE_PLUGIN_NAME = "bake_skin_weight_improve.py"
 
-HELP_PATH = "https://github.com/ShikouYamaue/SIWeightEditor/blob/master/README.md"
-REREASE_PATH = "https://github.com/ShikouYamaue/SIWeightEditor/releases"
+HELP_PATH = "https://github.com/cchina33/SIWeightEditor/blob/master/README.md"
+REREASE_PATH = "https://github.com/cchina33/SIWeightEditor"
+UI_DEFAULTS_VERSION = 2
 
 WIDGET_HEIGHT = 26
 BUTTON_HEIGHT = 22
@@ -29,9 +30,9 @@ COUNTER_PRINT = False
 
 # エディタ全体で共有する実行時状態（ウィジェット・テーブルモデル・本体間で一元参照）
 WINDOW = None
-FLOAT_DECIMALS = 4
-FLOAT_FORMAT = "{:.4f}"
-MAXIMUM_WEIGHT = 100
+FLOAT_DECIMALS = 3
+FLOAT_FORMAT = "{:.3f}"
+MAXIMUM_WEIGHT = 1
 MAXIMUM_INFLUENCE_COUNT = 3
 ZERO_CELL_DARKEN = 60
 WEIGHT_TRANSFER_MULTIPLE = None

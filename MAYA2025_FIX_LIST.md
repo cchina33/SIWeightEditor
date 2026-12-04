@@ -381,3 +381,51 @@ Maya 2025 互換化に続き、実務運用で発生した不具合の解消お�
       - `tools/model_edit/ref_joint_tab.py`（1,007 行）：`RefJointTabMixin`（リファレンス軸上書きタブ）
       - `tools/model_edit/cleanup_tab.py`（356 行）：`CleanupTabMixin`（メッシュ / シーンクリーンアップタブ）
     - 分割後に Maya 2025 実機テスト（シンボル欠落ゼロ・2 回連続リロード・AST 未定義グローバルゼロ・モデル修正 8 件・LRA／Freeze／単体ミラー 7 件）および Maya 2025 / 2026 / 2027 全 46 ファイル構文チェック（エラー 0 / 警告 0）をすべて通過確認済み。
+
+---
+
+### 12. モデル修正 Combine・シンメトリ自動設定・進捗プログレスウィンドウ ＆ メイン画面初期設定・永続化改善
+
+- **メッシュ結合＋JSON 作成 (Combine) 機能の実装**
+  - 対象：`Contents/scripts/siweighteditor_improve/tools/model_edit/core.py`、`Contents/scripts/siweighteditor_improve/tools/model_edit/combine_window.py`（新規）、`Contents/scripts/siweighteditor_improve/tools/model_edit/model_bone_tab.py`、`Contents/scripts/siweighteditor_improve/tools/model_edit_window.py`
+  - 内容：
+    - ステップ 1（修正開始）を 1 度以上実行し「修正中（`editing`）」レコードが存在する場合のみ「メッシュ結合＋JSON作成 (Combine)」ボタンを有効化（バインド解除済みメッシュのみ対象とすることで結合時のバインド解除→再バインド工程を排除）。
+    - 専用事前確認ウィンドウ（`CombineModelEditWindow`、`qt.SubWindow` 継承・Maya オーナー固定）を新設し、修正中メッシュの一覧チェック・ビューポート選択の自動反映／再同期・基準オブジェクト切替・**結合後オブジェクト名（`<基準名>_Combine`、二重付与防止）および作成 JSON 名の事前プレビュー**・頂点マージ距離しきい値（既定 `0.0010`）を提供。
+    - `combine_meshes_preserving_info()` により、基準オブジェクトの親グループ・アウトライナー並び順（結合対象が消える分を除外した残存兄弟基準で正確に復元）・所属 `objectSet`・単一マテリアル割り当てを保持して `polyUnite` を実行し、**頂点マージ（`polyMergeVertex`）→ トランスフォームリセット（`makeIdentity`）→ ピボット原点 `(0, 0, 0)` 移動（`move -rpr 0 0 0` 同等）→ `_Combine` リネーム** を単一 Undo チャンクで自動実行。
+    - `build_combined_skin_payload()` で結合・頂点マージ・リセット後の最終形状へ元 JSON 群のインフルエンスおよびウェイトをマッピングして `<結合名>.json`（`status = "editing"`）を保存し、`archive_json_files_to_old()` で不要になった元 JSON を `_old/` フォルダへ移動（同名衝突時は `_YYYYMMDD_HHMMSS`、同秒衝突時は連番を自動付与）。結合後は既存の「修正完了」ボタンから再バインド＆ウェイト復元可能（Maya 2025 実機 4 テスト全 PASS 確認済み）。
+
+- **修正開始（ステップ 1）時のシンメトリ自動設定＆永続化・フレーム移動ラベル改善**
+  - 対象：`Contents/scripts/siweighteditor_improve/tools/model_edit/core.py`、`Contents/scripts/siweighteditor_improve/tools/model_edit/model_bone_tab.py`、`Contents/scripts/siweighteditor_improve/tools/model_edit_window.py`
+  - 内容：
+    - ステップ 1 グループ内に「修正開始時にシンメトリを ON:」チェックボックス（初期状態 OFF）および空間（`オブジェクト` / `ワールド`）・軸（`X` / `Y` / `Z`）のラジオボタンを追加。
+    - `apply_maya_symmetry_setting()` により、修正開始実行時にチェック ON なら指定した空間・軸で `cmds.symmetricModelling(..., symmetry=True)` を適用、チェック OFF なら `symmetry=False` でシンメトリを OFF に設定。
+    - `load_model_edit_prefs()` / `save_model_edit_prefs()` により設定を `_model_edit_prefs.json` へ自動記録し、次回ウィンドウ起動時に前回設定を引き継ぐよう対応（バックアップ一覧読み込みからは自動除外）。
+    - フレーム移動チェックボックスの文言を `修正時は [ 0 ] フレームへ移動（完了後に元のフレームへ戻す）` へ改善し、数値と説明が一文で読めるよう整理。
+
+- **修正開始・修正完了時の進捗プログレスウィンドウ**
+  - 対象：`Contents/scripts/siweighteditor_improve/tools/model_edit/progress_dialog.py`（新規）、`Contents/scripts/siweighteditor_improve/tools/model_edit/core.py`、`Contents/scripts/siweighteditor_improve/tools/model_edit/model_bone_tab.py`、`Contents/scripts/siweighteditor_improve/tools/model_edit_window.py`
+  - 内容：
+    - `ModelEditProgressDialog`（Maya オーナー固定・親ウィンドウ中央配置・処理中誤操作防止の `ExcludeUserInputEvents` 対応）を新設。現在の処理内容・対象メッシュ名・プログレスバー（`0〜1000` 段階）・進捗％・処理件数・経過時間・推定残り時間（`format_duration_mmss` / `estimate_remaining_seconds`）をリアルタイム表示し、コンテキストマネージャにより完了時・例外発生時ともに自動でクローズ。
+    - `finish_modeling_and_restore()` および `_compute_restored_weights_by_surface()` に任意の `progress_callback=None` 引数を追加し、フリーズ・再バインド・サーフェス補間の頂点ループ・ウェイト適用・スムースの各段階で滑らかに進捗を通知（Maya 2025 実機 3 テスト全 PASS 確認済み）。
+
+- **メイン画面ボタン初期設定変更・即時永続化・リンク先更新**
+  - 対象：`Contents/scripts/siweighteditor_improve/editor/state.py`、`Contents/scripts/siweighteditor_improve/editor/ui_builder.py`、`Contents/scripts/siweighteditor_improve/siweighteditor.py`
+  - 内容：
+    - 初期設定を **0.0〜1.0 表示（`0-1` / `max_wt = 1` / 小数・丸め桁 `3`）** および **`Focus` / `Filter` / `Highlite` / `Bone Vis` / `Keep Bone` = ON** へ変更。
+    - `UI_DEFAULTS_VERSION = 2` を導入し、既存ユーザー環境（旧設定 JSON）からはウィンドウ位置・サイズを保ったまま初回 1 回だけ新デフォルトへ移行しつつ、各トグル・表示単位の切り替え時に `_save_ui_prefs_now()` で即座に保存して次回起動時に前回設定を確実に引き継げるよう強化（Maya 2025 実機 5 テスト全 PASS 確認済み）。
+    - `HELP_PATH` / `REREASE_PATH` を本リポジトリ（`https://github.com/cchina33/SIWeightEditor` 系）へ更新。
+
+- **修正開始・修正完了時のアウトライナー点滅防止 ＆ 不要ダミーロケータ抑止**
+  - 対象：`Contents/scripts/siweighteditor_improve/tools/model_edit/model_bone_tab.py`、`Contents/scripts/siweighteditor_improve/tools/model_edit/joint_edit_tab.py`、`Contents/scripts/siweighteditor_improve/tools/model_edit/core.py`
+  - 原因：修正完了・開始中の `cmds.skinCluster` や `TemporaryReparent`（ダミーロケータ作成・削除）による選択変化が、プログレスウィンドウの `QApplication.processEvents()` 経由で毎回アウトライナーや `SelectionChanged` 監視へ流れ、ジョイントハイライトが点滅していた。
+  - 修正内容：
+    - `_suspend_maya_ui_during_batch()` コンテキストマネージャを新設し、一括処理中は全アウトライナーパネルの `outlinerEditor(..., lockMainConnection=True)` および Qt `setUpdatesEnabled(False)`、`cmds.refresh(suspend=True)`、`SIWeightEditor` 本体および `ModelEditWindow` 自身の `SelectionChanged` 監視を一時停止（正常終了・例外発生時とも `finally` で確実に復元＆再描画）。プログレスウィンドウのみ滑らかに更新しつつアウトライナー点滅を解消。
+    - `_has_reparentable_children()` を追加し、子トランスフォーム／ジョイントを持たないメッシュでは `TemporaryReparent`（ダミーロケータ生成・削除）自体をスキップして高速化＆ノード増減を抑止（面・頂点削除後の自動サーフェス復元を含む Maya 2025 実機 4 テスト全 PASS 確認済み）。
+
+- **メモリ（RAM）保持モード（JSON 非保存・SSD/M.2 負担軽減）＆ 2 層の安全ガード**
+  - 対象：`Contents/scripts/siweighteditor_improve/tools/model_edit/core.py`、`Contents/scripts/siweighteditor_improve/tools/model_edit/model_bone_tab.py`、`Contents/scripts/siweighteditor_improve/tools/model_edit/combine_window.py`、`Contents/scripts/siweighteditor_improve/tools/model_edit_window.py`、`Contents/scripts/siweighteditor_improve/editor/weight_ops.py`、`Contents/scripts/siweighteditor_improve/tools/rig_cleanup_helper.py`
+  - 内容：
+    - `capture_mesh_skin_payload()` / `export_mesh_skin_memory()` / `load_record_payload()` / `save_record_payload()` / `delete_memory_record()` を実装し、ステップ 1 の「JSON を保存せずメモリ (RAM) に保持する」チェック ON 時はディスク書き込み 0 バイトで高速退避・復元・メモリ同士の Combine を実行可能にした（Maya プロセス内辞書へ保持し、ウィンドウ再起動やモジュール `reload` 後も Maya 終了まで維持。一覧では `修正中 [RAM]` / `復元済 [RAM]` として識別表示）。
+    - **安全ガード ①（JSON 未保存時）**：`has_any_disk_json_backup()` により有効なウェイト JSON が 1 件も保存されていない場合はチェックを自動 OFF ＆ 無効化。
+    - **安全ガード ②（ウェイト 1 箇所でも調整時）**：`om_bake_skin_weight()`（メインエディタ全ウェイト編集・Remap）および `_apply_vertex_weights_undoable()`（ミラー・コピー・安全バインド・ウェイト無しバインド）から `mark_weights_modified()` を即時通知して開いているウィンドウのチェックを自動 OFF ＆ 無効化。さらに Maya 標準ペイントツール等の外部変更や未保存メッシュに備え、開始直前に `has_mesh_weights_changed_since_json()` で OpenMaya 実値比較（許容誤差 `1e-5`）を行い、1 頂点でも差分があれば自動で JSON 保存へフォールバック（次回 JSON 保存完了時に `clear_weights_modified()` で再有効化）。
+    - Maya 2025 実機 4 テスト（ディスク書き込みゼロ検証・メモリ Combine・1 頂点外部変更検知・二重リロード維持）および全 46 ファイルの Maya 2025（Python 3.11.4）/ Maya 2026（Python 3.11.9）/ Maya 2027（Python 3.13.9）構文エラー 0・警告 0 を確認済み。

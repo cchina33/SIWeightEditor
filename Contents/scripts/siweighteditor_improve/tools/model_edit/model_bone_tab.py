@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
 """モデル / ボーン修正タブ（ウェイト保持・JSON 退避＆再バインド復元）の UI とハンドラ。"""
 
+import contextlib
 import json
 import os
 
+from maya import OpenMayaUI as omui
 from maya import cmds
 from maya import mel
 
@@ -11,9 +13,12 @@ from ... import lang
 from ... import qt
 from ...qt import *
 from .. import rig_cleanup_helper
+from . import combine_window
 from . import core
+from . import progress_dialog
 from .core import (
     LAST_JOINT_CACHE_FILENAME,
+    MODEL_EDIT_PREFS_FILENAME,
     _active_storage_dir as _get_storage_dir,
     _clear_last_seed_joints,
     _detach_and_freeze_for_modeling,
@@ -24,8 +29,23 @@ from .core import (
     _resolve_cached_joints,
     _resolve_target_mesh_for_record,
     _save_last_seed_joints,
+    apply_maya_symmetry_setting,
+    clear_weights_modified,
+    delete_memory_record,
     export_mesh_skin_json,
+    export_mesh_skin_memory,
     finish_modeling_and_restore,
+    get_memory_records,
+    has_any_disk_json_backup,
+    has_mesh_weights_changed_since_json,
+    is_memory_record_path,
+    is_weights_modified,
+    load_model_edit_prefs,
+    load_record_payload,
+    mark_weights_modified,
+    normalize_record_key,
+    save_model_edit_prefs,
+    save_record_payload,
 )
 
 class ModelBoneTabMixin(object):
@@ -64,8 +84,8 @@ class ModelBoneTabMixin(object):
 
         self.restore_frame_chk = QCheckBox(
             lang.Lang(
-                en="Jump to edit frame on start & restore original frame after finish:",
-                ja=u"修正開始時に指定フレームへ移動し、完了後に元のフレームへ戻す:",
+                en="Move to frame",
+                ja=u"修正時は",
             ).output()
         )
         self.restore_frame_chk.setChecked(True)
@@ -77,13 +97,20 @@ class ModelBoneTabMixin(object):
         self.edit_frame_spin.setMaximumWidth(72)
         self.edit_frame_spin.setToolTip(
             lang.Lang(
-                en="Frame used while editing mesh/bones (default: 0)",
+                en="Frame used while modifying mesh/bones (default: 0)",
                 ja=u"モデリング・ボーン修正時に移動する基準フレーム（デフォルト: 0）",
             ).output()
         )
         self.restore_frame_chk.toggled.connect(self.edit_frame_spin.setEnabled)
         frame_row.addWidget(self.edit_frame_spin)
-        frame_row.addWidget(QLabel(lang.Lang(en="f", ja=u"フレーム").output()))
+        self.edit_frame_suffix_label = QLabel(
+            lang.Lang(
+                en="(restore original frame on finish)",
+                ja=u"フレームへ移動（完了後に元のフレームへ戻す）",
+            ).output()
+        )
+        self.restore_frame_chk.toggled.connect(self.edit_frame_suffix_label.setEnabled)
+        frame_row.addWidget(self.edit_frame_suffix_label)
         frame_row.addStretch(1)
         step1_layout.addLayout(frame_row)
 
@@ -104,6 +131,91 @@ class ModelBoneTabMixin(object):
         )
         self.include_shared_meshes_chk.setChecked(True)
         step1_layout.addWidget(self.include_shared_meshes_chk)
+
+        # メモリ (RAM) 保持モード（JSON を SSD へ書かず高速退避・初回未保存時／ウェイト調整後は選択不可）
+        sym_prefs = load_model_edit_prefs()
+        self.memory_only_chk = QCheckBox(
+            lang.Lang(
+                en="Keep weights in memory (RAM) without saving JSON (Fast / No SSD write; cleared on Maya exit)",
+                ja=u"JSON を保存せずメモリ (RAM) に保持する（高速・SSD 負担軽減 / Maya 終了で消去）",
+            ).output()
+        )
+        self._syncing_memory_chk = True
+        try:
+            self.memory_only_chk.setChecked(bool(sym_prefs.get("memory_only", False)))
+        finally:
+            self._syncing_memory_chk = False
+        self.memory_only_chk.toggled.connect(self._on_memory_only_toggled)
+        step1_layout.addWidget(self.memory_only_chk)
+
+        # 修正開始時のシンメトリ自動設定行（初期状態 OFF / 設定を JSON へ記録）
+        sym_row = QHBoxLayout()
+        sym_row.setContentsMargins(0, 0, 0, 0)
+        sym_row.setSpacing(6)
+
+        self.enable_symmetry_chk = QCheckBox(
+            lang.Lang(
+                en="Symmetry on start:",
+                ja=u"修正開始時にシンメトリを ON:",
+            ).output()
+        )
+        self.enable_symmetry_chk.setToolTip(
+            lang.Lang(
+                en="ON: Enables Maya Symmetry with the selected Space & Axis on Step 1.\nOFF: Turns Maya Symmetry OFF on Step 1.",
+                ja=u"ON：修正開始時に指定した空間・軸で Maya のシンメトリを ON にします。\nOFF：修正開始時に Maya のシンメトリを OFF にします。",
+            ).output()
+        )
+        sym_row.addWidget(self.enable_symmetry_chk)
+
+        self.sym_space_group = QButtonGroup(self)
+        self.sym_space_object_rb = QRadioButton(lang.Lang(en="Object", ja=u"オブジェクト").output())
+        self.sym_space_world_rb = QRadioButton(lang.Lang(en="World", ja=u"ワールド").output())
+        self.sym_space_group.addButton(self.sym_space_object_rb)
+        self.sym_space_group.addButton(self.sym_space_world_rb)
+        sym_row.addWidget(self.sym_space_object_rb)
+        sym_row.addWidget(self.sym_space_world_rb)
+
+        sym_sep = QLabel("|")
+        sym_sep.setStyleSheet("color: #777d88;")
+        sym_row.addWidget(sym_sep)
+
+        self.sym_axis_group = QButtonGroup(self)
+        self.sym_axis_x_rb = QRadioButton("X")
+        self.sym_axis_y_rb = QRadioButton("Y")
+        self.sym_axis_z_rb = QRadioButton("Z")
+        self.sym_axis_group.addButton(self.sym_axis_x_rb)
+        self.sym_axis_group.addButton(self.sym_axis_y_rb)
+        self.sym_axis_group.addButton(self.sym_axis_z_rb)
+        sym_row.addWidget(self.sym_axis_x_rb)
+        sym_row.addWidget(self.sym_axis_y_rb)
+        sym_row.addWidget(self.sym_axis_z_rb)
+        sym_row.addStretch(1)
+        step1_layout.addLayout(sym_row)
+
+        self._syncing_sym_ui = True
+        try:
+            self.enable_symmetry_chk.setChecked(bool(sym_prefs.get("symmetry_enabled", False)))
+            if sym_prefs.get("symmetry_space", "world") == "object":
+                self.sym_space_object_rb.setChecked(True)
+            else:
+                self.sym_space_world_rb.setChecked(True)
+            saved_axis = sym_prefs.get("symmetry_axis", "x")
+            if saved_axis == "y":
+                self.sym_axis_y_rb.setChecked(True)
+            elif saved_axis == "z":
+                self.sym_axis_z_rb.setChecked(True)
+            else:
+                self.sym_axis_x_rb.setChecked(True)
+        finally:
+            self._syncing_sym_ui = False
+
+        self._update_symmetry_radio_enabled()
+        self.enable_symmetry_chk.toggled.connect(self._on_symmetry_ui_changed)
+        self.sym_space_object_rb.toggled.connect(self._on_symmetry_ui_changed)
+        self.sym_space_world_rb.toggled.connect(self._on_symmetry_ui_changed)
+        self.sym_axis_x_rb.toggled.connect(self._on_symmetry_ui_changed)
+        self.sym_axis_y_rb.toggled.connect(self._on_symmetry_ui_changed)
+        self.sym_axis_z_rb.toggled.connect(self._on_symmetry_ui_changed)
 
         # 記憶済みジョイント表示行（2 回目以降は未選択でも修正開始可能）
         cached_row = QHBoxLayout()
@@ -197,6 +309,18 @@ class ModelBoneTabMixin(object):
         self.delete_record_but.clicked.connect(self.delete_selected_record)
         list_btn_row.addWidget(self.delete_record_but)
         list_layout.addLayout(list_btn_row)
+
+        # 修正中メッシュの結合＋統合 JSON 作成ボタン（ステップ 1 実行後のみ有効）
+        self.open_combine_but = QPushButton(
+            lang.Lang(
+                en="Combine Meshes + Create JSON (Combine)",
+                ja=u"メッシュ結合＋JSON作成 (Combine)",
+            ).output()
+        )
+        self.open_combine_but.setMinimumHeight(28)
+        self.open_combine_but.setEnabled(False)
+        self.open_combine_but.clicked.connect(self.open_combine_window)
+        list_layout.addWidget(self.open_combine_but)
 
         layout.addWidget(list_box, 1)
 
@@ -351,11 +475,15 @@ class ModelBoneTabMixin(object):
         return [self._records[r] for r in rows if 0 <= r < len(self._records)]
 
     def reload_record_list(self, select_paths=None):
-        """保存フォルダ内の JSON バックアップ一覧を読み込んでテーブルへ表示する。"""
+        """保存フォルダ内の JSON およびメモリ (RAM) 保持バックアップ一覧を読み込んでテーブルへ表示する。"""
         storage_dir = _get_storage_dir()
         records = []
         for fname in sorted(os.listdir(storage_dir)):
-            if not fname.lower().endswith(".json") or fname == LAST_JOINT_CACHE_FILENAME:
+            if (
+                not fname.lower().endswith(".json")
+                or fname == LAST_JOINT_CACHE_FILENAME
+                or fname == MODEL_EDIT_PREFS_FILENAME
+            ):
                 continue
             full_path = os.path.join(storage_dir, fname)
             try:
@@ -365,6 +493,7 @@ class ModelBoneTabMixin(object):
                     continue
                 records.append({
                     "path": full_path,
+                    "is_memory": False,
                     "mesh_short": data.get("mesh_short", fname),
                     "mesh_long": data.get("mesh_long", ""),
                     "status": data.get("status", "editing"),
@@ -375,6 +504,21 @@ class ModelBoneTabMixin(object):
             except Exception:
                 continue
 
+        # メモリ (RAM) 上に保持しているレコードも一覧へ統合する
+        for mem_key, data in get_memory_records().items():
+            if not isinstance(data, dict) or ("weights" not in data) or ("influences" not in data):
+                continue
+            records.append({
+                "path": mem_key,
+                "is_memory": True,
+                "mesh_short": data.get("mesh_short", mem_key),
+                "mesh_long": data.get("mesh_long", ""),
+                "status": data.get("status", "editing"),
+                "vertex_count": int(data.get("vertex_count", 0)),
+                "bone_count": len(data.get("influences") or []),
+                "saved_at": data.get("saved_at", ""),
+            })
+
         # 修正中（editing）を上位、同一ステータス内は新しい順に並べる
         records.sort(key=lambda r: r["saved_at"], reverse=True)
         records.sort(key=lambda r: 0 if r["status"] == "editing" else 1)
@@ -383,9 +527,9 @@ class ModelBoneTabMixin(object):
         norm_targets = set()
         if select_paths:
             if isinstance(select_paths, (list, tuple, set)):
-                norm_targets = set(os.path.normcase(p) for p in select_paths if p)
+                norm_targets = set(normalize_record_key(p) for p in select_paths if p)
             else:
-                norm_targets = {os.path.normcase(select_paths)}
+                norm_targets = {normalize_record_key(select_paths)}
 
         self.record_table.setRowCount(len(records))
         rows_to_select = []
@@ -394,13 +538,23 @@ class ModelBoneTabMixin(object):
             mesh_item.setToolTip(rec["mesh_long"])
 
             is_editing = rec["status"] == "editing"
-            status_text = (
-                lang.Lang(en="Editing", ja=u"修正中").output()
-                if is_editing
-                else lang.Lang(en="Restored", ja=u"復元済").output()
-            )
+            is_mem = bool(rec.get("is_memory", False))
+            if is_mem:
+                status_text = (
+                    lang.Lang(en="Editing [RAM]", ja=u"修正中 [RAM]").output()
+                    if is_editing
+                    else lang.Lang(en="Restored [RAM]", ja=u"復元済 [RAM]").output()
+                )
+                status_color = QColor(115, 220, 255) if is_editing else QColor(140, 235, 200)
+            else:
+                status_text = (
+                    lang.Lang(en="Editing", ja=u"修正中").output()
+                    if is_editing
+                    else lang.Lang(en="Restored", ja=u"復元済").output()
+                )
+                status_color = QColor(255, 200, 90) if is_editing else QColor(150, 225, 160)
             status_item = QTableWidgetItem(status_text)
-            status_item.setForeground(QColor(255, 200, 90) if is_editing else QColor(150, 225, 160))
+            status_item.setForeground(status_color)
 
             vtx_item = QTableWidgetItem(str(rec["vertex_count"]))
             vtx_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -414,7 +568,7 @@ class ModelBoneTabMixin(object):
             self.record_table.setItem(idx, 3, bone_item)
             self.record_table.setItem(idx, 4, time_item)
 
-            if norm_targets and os.path.normcase(rec["path"]) in norm_targets:
+            if norm_targets and normalize_record_key(rec["path"]) in norm_targets:
                 rows_to_select.append(idx)
 
         self.record_table.clearSelection()
@@ -426,6 +580,155 @@ class ModelBoneTabMixin(object):
                 sel_model.select(QItemSelection(idx_left, idx_right), QItemSelectionModel.Select)
         elif records:
             self.record_table.selectRow(0)
+
+        self._update_combine_button_state()
+        self._update_memory_only_checkbox_state()
+
+    def _on_memory_only_toggled(self, checked):
+        """メモリ保持チェックボックス変更時に設定を記録する。"""
+        if getattr(self, "_syncing_memory_chk", False):
+            return
+        save_model_edit_prefs({"memory_only": bool(checked)})
+
+    def _update_memory_only_checkbox_state(self):
+        """ディスク JSON の存在有無とウェイト変更状態に応じてメモリ保持チェックの有効状態を制御する。"""
+        if not hasattr(self, "memory_only_chk"):
+            return
+        has_disk = has_any_disk_json_backup()
+        dirty = is_weights_modified()
+        can_use = bool(has_disk and (not dirty))
+
+        self._syncing_memory_chk = True
+        try:
+            if not can_use:
+                self.memory_only_chk.setChecked(False)
+                self.memory_only_chk.setEnabled(False)
+            else:
+                self.memory_only_chk.setEnabled(True)
+        finally:
+            self._syncing_memory_chk = False
+
+        if not has_disk:
+            self.memory_only_chk.setToolTip(
+                lang.Lang(
+                    en="Disabled: Save at least one JSON backup first to prevent data loss.",
+                    ja=u"選択不可：事故防止のため、1 度以上 JSON バックアップを保存してから使用できます。",
+                ).output()
+            )
+        elif dirty:
+            self.memory_only_chk.setToolTip(
+                lang.Lang(
+                    en="Disabled: Weight value(s) were modified. Run Step 1 with JSON save once to re-enable.",
+                    ja=u"選択不可：ウェイト値が調整されたため無効です。次回 1 度 JSON 保存を行うと再び選択できます。",
+                ).output()
+            )
+        else:
+            self.memory_only_chk.setToolTip(
+                lang.Lang(
+                    en="Available: Stores weights in RAM without writing JSON to SSD/M.2 (cleared when Maya closes).",
+                    ja=u"使用可能：SSD/M.2 へ JSON を書き込まずメモリ (RAM) 上で高速に退避・復元します（Maya 終了で消去）。",
+                ).output()
+            )
+
+    def _update_combine_button_state(self):
+        """ステップ 1（修正開始）済みの修正中レコード有無に応じて Combine ボタンの有効状態を更新する。"""
+        if not hasattr(self, "open_combine_but"):
+            return
+        editing_count = sum(1 for rec in self._records if rec.get("status") == "editing")
+        has_editing = editing_count >= 1
+        self.open_combine_but.setEnabled(has_editing)
+        if has_editing:
+            self.open_combine_but.setToolTip(
+                lang.Lang(
+                    en="Open Combine preview window to merge 2+ editing meshes and generate a combined JSON (Editing records: {0}).",
+                    ja=u"修正中メッシュを 2 個以上結合して統合 JSON を作成する事前確認ウィンドウを開きます（修正中: {0} 件）。",
+                ).output().format(editing_count)
+            )
+        else:
+            self.open_combine_but.setToolTip(
+                lang.Lang(
+                    en="Available only after running Step 1 (Start Editing) at least once.",
+                    ja=u"ステップ 1（修正開始）を 1 度以上実行して「修正中」レコードがある状態でのみ使用できます。",
+                ).output()
+            )
+
+    def _get_symmetry_ui_state(self):
+        """シンメトリ設定 UI（ON/OFF・空間・軸）の現在値を辞書で返す。"""
+        enabled = bool(self.enable_symmetry_chk.isChecked()) if hasattr(self, "enable_symmetry_chk") else False
+        space = "object" if (hasattr(self, "sym_space_object_rb") and self.sym_space_object_rb.isChecked()) else "world"
+        if hasattr(self, "sym_axis_y_rb") and self.sym_axis_y_rb.isChecked():
+            axis = "y"
+        elif hasattr(self, "sym_axis_z_rb") and self.sym_axis_z_rb.isChecked():
+            axis = "z"
+        else:
+            axis = "x"
+        return {
+            "symmetry_enabled": enabled,
+            "symmetry_space": space,
+            "symmetry_axis": axis,
+        }
+
+    def _update_symmetry_radio_enabled(self):
+        """シンメトリ ON/OFF チェック状態に応じて空間・軸ラジオボタンの有効状態を更新する。"""
+        enabled = bool(self.enable_symmetry_chk.isChecked()) if hasattr(self, "enable_symmetry_chk") else False
+        for widget_name in (
+            "sym_space_object_rb",
+            "sym_space_world_rb",
+            "sym_axis_x_rb",
+            "sym_axis_y_rb",
+            "sym_axis_z_rb",
+        ):
+            widget = getattr(self, widget_name, None)
+            if widget is not None:
+                widget.setEnabled(enabled)
+
+    def _on_symmetry_ui_changed(self, *_args):
+        """シンメトリ設定 UI の変更時にラジオボタン活性状態を更新し設定を JSON へ保存する。"""
+        if getattr(self, "_syncing_sym_ui", False):
+            return
+        self._update_symmetry_radio_enabled()
+        save_model_edit_prefs(self._get_symmetry_ui_state())
+
+    def _apply_symmetry_setting_for_start(self):
+        """修正開始時の UI 設定に従って Maya のシンメトリを ON/OFF 設定して結果を返す。"""
+        st = self._get_symmetry_ui_state()
+        save_model_edit_prefs(st)
+        try:
+            return apply_maya_symmetry_setting(
+                enabled=st["symmetry_enabled"],
+                space=st["symmetry_space"],
+                axis=st["symmetry_axis"],
+            )
+        except Exception as exc:
+            print("ModelEdit symmetry setting warning:", exc)
+            return None
+
+    def open_combine_window(self):
+        """修正中メッシュの結合＋JSON 作成ウィンドウを開く（ステップ 1 未開始時は開かない）。"""
+        self.reload_record_list()
+        editing_records = [rec for rec in self._records if rec.get("status") == "editing"]
+        if not editing_records:
+            self._set_status(
+                lang.Lang(
+                    en="Combine is available only after running Step 1 (Start Editing).",
+                    ja=u"メッシュ結合＋JSON作成は、先にステップ 1（修正開始）を実行してから使用してください。",
+                ).output(),
+                error=True,
+            )
+            return
+
+        if getattr(self, "combine_window", None) is not None:
+            try:
+                self.combine_window.refresh_entries(sync_initial_selection=True)
+                self.combine_window.show()
+                self.combine_window.raise_()
+                self.combine_window.activateWindow()
+                return
+            except Exception:
+                self.combine_window = None
+
+        self.combine_window = combine_window.CombineModelEditWindow(self)
+        self.combine_window.show()
 
     def select_all_editing_records(self):
         """一覧の中から「修正中」ステータスのバックアップをすべて選択する。"""
@@ -462,6 +765,124 @@ class ModelBoneTabMixin(object):
                 cmds.autoKeyframe(state=True)
             except Exception:
                 pass
+
+    @contextlib.contextmanager
+    def _suspend_maya_ui_during_batch(self):
+        """一括処理中にアウトライナーのハイライト点滅・ビューポート再描画・不要な選択連動を一時停止する。"""
+        prev_batch = bool(getattr(self, "_batch_running", False))
+        self._batch_running = True
+
+        editor = getattr(self, "editor", None)
+        editor_job_paused = False
+        if (
+            editor is not None
+            and not getattr(editor, "closed_flag", False)
+            and getattr(editor, "scriptjob", False)
+            and hasattr(editor, "remove_job")
+        ):
+            try:
+                editor.remove_job()
+                editor_job_paused = True
+            except Exception:
+                editor_job_paused = False
+
+        locked_outliners = []
+        paused_widgets = []
+        seen_widget_ids = set()
+        refresh_suspended_here = False
+        is_batch_mode = False
+        try:
+            is_batch_mode = bool(cmds.about(batch=True))
+        except Exception:
+            is_batch_mode = False
+
+        if not is_batch_mode:
+            try:
+                panels = cmds.getPanel(type="outlinerPanel") or []
+            except Exception:
+                panels = []
+
+            for panel in panels:
+                editor_name = None
+                try:
+                    editor_name = cmds.outlinerPanel(panel, query=True, outlinerEditor=True)
+                except Exception:
+                    editor_name = None
+
+                # アウトライナーの選択接続更新を一時ロックしてジョイントハイライト点滅を防ぐ
+                if editor_name:
+                    try:
+                        prev_lock = bool(cmds.outlinerEditor(editor_name, query=True, lockMainConnection=True))
+                        if not prev_lock:
+                            cmds.outlinerEditor(editor_name, edit=True, lockMainConnection=True)
+                            locked_outliners.append((editor_name, prev_lock))
+                    except Exception:
+                        pass
+
+                # アウトライナーの Qt ウィジェット再描画も一時停止して画面のチラつきを抑える
+                for ctrl_name in (panel, editor_name):
+                    if not ctrl_name:
+                        continue
+                    try:
+                        ptr = omui.MQtUtil.findControl(ctrl_name)
+                        if not ptr:
+                            continue
+                        ptr_int = int(ptr)
+                        if ptr_int in seen_widget_ids:
+                            continue
+                        seen_widget_ids.add(ptr_int)
+                        widget = qt.shiboken.wrapInstance(ptr_int, QWidget)
+                        if widget is not None:
+                            prev_upd = bool(widget.updatesEnabled())
+                            if prev_upd:
+                                widget.setUpdatesEnabled(False)
+                                paused_widgets.append((widget, prev_upd))
+                    except Exception:
+                        pass
+
+            try:
+                already_suspended = bool(cmds.refresh(query=True, suspend=True))
+                if not already_suspended:
+                    cmds.refresh(suspend=True)
+                    refresh_suspended_here = True
+            except Exception:
+                refresh_suspended_here = False
+
+        try:
+            yield
+        finally:
+            for ed_name, prev_lock in locked_outliners:
+                try:
+                    cmds.outlinerEditor(ed_name, edit=True, lockMainConnection=prev_lock)
+                except Exception:
+                    pass
+            for widget, prev_upd in paused_widgets:
+                try:
+                    widget.setUpdatesEnabled(prev_upd)
+                    widget.update()
+                except Exception:
+                    pass
+            if refresh_suspended_here:
+                try:
+                    cmds.refresh(suspend=False)
+                except Exception:
+                    pass
+                try:
+                    cmds.refresh()
+                except Exception:
+                    pass
+            self._batch_running = prev_batch
+            if (
+                editor_job_paused
+                and editor is not None
+                and not getattr(editor, "closed_flag", False)
+                and getattr(editor, "scriptjob", False)
+                and hasattr(editor, "create_job")
+            ):
+                try:
+                    editor.create_job()
+                except Exception:
+                    pass
 
     @staticmethod
     def _collect_skeleton_joints_for_meshes(target_meshes):
@@ -737,69 +1158,212 @@ class ModelBoneTabMixin(object):
         drifted_bones = []
         saved_paths = []
         started_names = []
+        memory_fallback_reason = None
+
+        self._update_memory_only_checkbox_state()
+        use_memory_only = bool(
+            hasattr(self, "memory_only_chk")
+            and self.memory_only_chk.isEnabled()
+            and self.memory_only_chk.isChecked()
+        )
 
         prev_autokey = self._disable_auto_keyframe_temporarily()
-        try:
-            if self.restore_frame_chk.isChecked():
+        total_meshes = len(target_meshes)
+        prog_title = lang.Lang(
+            en="Starting Model Edit...",
+            ja=u"修正開始を実行中...",
+        ).output()
+        with progress_dialog.ModelEditProgressDialog(
+            title=prog_title,
+            total_items=total_meshes,
+            parent=self,
+        ) as prog:
+            with self._suspend_maya_ui_during_batch():
                 try:
-                    saved_frame = float(cmds.currentTime(query=True))
-                    edit_frame = float(self.edit_frame_spin.value())
-                    self._saved_frame = saved_frame
-                    if abs(saved_frame - edit_frame) > 1e-6:
-                        cmds.currentTime(edit_frame, edit=True)
-                except Exception as exc:
-                    print("ModelEdit frame switch warning:", exc)
-
-            cmds.undoInfo(openChunk=True, chunkName="SIWE_StartModelEdit")
-            try:
-                if self.bind_pose_chk.isChecked():
-                    pose_info = self._inspect_skeleton_rotation_state(target_meshes, edit_frame)
-                    # 基準フレームに回転キーがある、または既に全ボーン Rotate=(0,0,0) の場合は古い dagPose による回転汚染を防ぐためスキップする
-                    if edit_frame is not None and (pose_info["keyed_at_edit_frame"] > 0 or pose_info["all_zero_rot"]):
-                        if pose_info["keyed_at_edit_frame"] > 0:
-                            bind_pose_skipped_reason = lang.Lang(
-                                en="Skipped gotoBindPose (frame {0} has rotation keyframes on {1} joint(s); protected from dagPose drift)",
-                                ja=u"gotoBindPose をスキップ（{0} フレームに回転キー {1} 本を検出：古い dagPose による回転混入を防止）",
-                            ).output().format(_format_frame_value(edit_frame), pose_info["keyed_at_edit_frame"])
-                        else:
-                            bind_pose_skipped_reason = lang.Lang(
-                                en="Skipped gotoBindPose (all joints already at Rotate=(0,0,0) on frame {0})",
-                                ja=u"gotoBindPose をスキップ（{0} フレームの全ボーン回転が既に 0,0,0 の A ポーズのため保護）",
-                            ).output().format(_format_frame_value(edit_frame))
-                    else:
+                    if self.restore_frame_chk.isChecked():
+                        prog.update_progress(
+                            0.02,
+                            message=lang.Lang(
+                                en="Switching to reference frame...",
+                                ja=u"基準フレームへ移動中...",
+                            ).output(),
+                            current_item=0,
+                            force=True,
+                        )
                         try:
-                            cmds.select(target_meshes, replace=True)
-                            mel.eval("gotoBindPose;")
-                            drifted_bones = self._sanitize_rotations_after_bind_pose(pose_info["pre_rot_map"])
-                        except Exception:
-                            pass
-                cmds.selectMode(object=True)
-                for mesh_long in target_meshes:
-                    save_path, payload = export_mesh_skin_json(
-                        mesh_long,
-                        saved_frame=saved_frame,
-                        edit_frame=edit_frame,
-                    )
-                    _detach_and_freeze_for_modeling(mesh_long)
-                    saved_paths.append(save_path)
-                    started_names.append("{0}({1}vtx)".format(payload["mesh_short"], payload["vertex_count"]))
-                cmds.select(target_meshes, replace=True)
-            except Exception as exc:
-                self._set_status(
-                    lang.Lang(en="Error: {0}", ja=u"エラー: {0}").output().format(exc),
-                    error=True,
-                )
-                raise
-            finally:
-                cmds.undoInfo(closeChunk=True)
-        finally:
-            self._restore_auto_keyframe_state(prev_autokey)
+                            saved_frame = float(cmds.currentTime(query=True))
+                            edit_frame = float(self.edit_frame_spin.value())
+                            self._saved_frame = saved_frame
+                            if abs(saved_frame - edit_frame) > 1e-6:
+                                cmds.currentTime(edit_frame, edit=True)
+                        except Exception as exc:
+                            print("ModelEdit frame switch warning:", exc)
 
-        self.reload_record_list(select_paths=saved_paths)
-        short_msg = lang.Lang(
-            en="Ready ({0} mesh(es)): Weights recorded & unbound.",
-            ja=u"修正開始（{0} メッシュ）：ウェイト記録・解除完了。",
-        ).output().format(len(started_names))
+                    cmds.undoInfo(openChunk=True, chunkName="SIWE_StartModelEdit")
+                    try:
+                        if self.bind_pose_chk.isChecked():
+                            prog.update_progress(
+                                0.05,
+                                message=lang.Lang(
+                                    en="Checking bind pose...",
+                                    ja=u"バインドポーズを確認・調整中...",
+                                ).output(),
+                                current_item=0,
+                                force=True,
+                            )
+                            pose_info = self._inspect_skeleton_rotation_state(target_meshes, edit_frame)
+                            # 基準フレームに回転キーがある、または既に全ボーン Rotate=(0,0,0) の場合は古い dagPose による回転汚染を防ぐためスキップする
+                            if edit_frame is not None and (pose_info["keyed_at_edit_frame"] > 0 or pose_info["all_zero_rot"]):
+                                if pose_info["keyed_at_edit_frame"] > 0:
+                                    bind_pose_skipped_reason = lang.Lang(
+                                        en="Skipped gotoBindPose (frame {0} has rotation keyframes on {1} joint(s); protected from dagPose drift)",
+                                        ja=u"gotoBindPose をスキップ（{0} フレームに回転キー {1} 本を検出：古い dagPose による回転混入を防止）",
+                                    ).output().format(_format_frame_value(edit_frame), pose_info["keyed_at_edit_frame"])
+                                else:
+                                    bind_pose_skipped_reason = lang.Lang(
+                                        en="Skipped gotoBindPose (all joints already at Rotate=(0,0,0) on frame {0})",
+                                        ja=u"gotoBindPose をスキップ（{0} フレームの全ボーン回転が既に 0,0,0 の A ポーズのため保護）",
+                                    ).output().format(_format_frame_value(edit_frame))
+                            else:
+                                try:
+                                    cmds.select(target_meshes, replace=True)
+                                    mel.eval("gotoBindPose;")
+                                    drifted_bones = self._sanitize_rotations_after_bind_pose(pose_info["pre_rot_map"])
+                                except Exception:
+                                    pass
+
+                        # メモリ保持モード時は Maya 標準ペイント等での外部ウェイト変更や未保存メッシュが無いか実検証する
+                        if use_memory_only:
+                            prog.update_progress(
+                                0.07,
+                                message=lang.Lang(
+                                    en="Verifying weights against saved JSON...",
+                                    ja=u"保存済み JSON とのウェイト差分を確認中...",
+                                ).output(),
+                                current_item=0,
+                                force=True,
+                            )
+                            if is_weights_modified() or not has_any_disk_json_backup():
+                                use_memory_only = False
+                                memory_fallback_reason = lang.Lang(
+                                    en="Switched to JSON save (weights modified or no JSON backup yet).",
+                                    ja=u"安全のため JSON 保存へ自動切替しました（ウェイト変更あり／JSON 未保存）。",
+                                ).output()
+                            else:
+                                for check_mesh in target_meshes:
+                                    changed, reason_code = has_mesh_weights_changed_since_json(check_mesh)
+                                    if changed:
+                                        use_memory_only = False
+                                        mark_weights_modified(reason_code)
+                                        c_short = check_mesh.split("|")[-1]
+                                        if reason_code == "no_json":
+                                            memory_fallback_reason = lang.Lang(
+                                                en="Switched to JSON save ({0} has no saved JSON backup yet).",
+                                                ja=u"安全のため JSON 保存へ自動切替しました（{0} の JSON が未保存）。",
+                                            ).output().format(c_short)
+                                        else:
+                                            memory_fallback_reason = lang.Lang(
+                                                en="Switched to JSON save (detected weight change on {0}).",
+                                                ja=u"安全のため JSON 保存へ自動切替しました（{0} のウェイト変更を検出）。",
+                                            ).output().format(c_short)
+                                        break
+
+                        cmds.selectMode(object=True)
+                        for idx, mesh_long in enumerate(target_meshes):
+                            short_name = mesh_long.split("|")[-1]
+                            start_r = 0.08 + 0.86 * (float(idx) / float(max(1, total_meshes)))
+                            mid_r = 0.08 + 0.86 * ((float(idx) + 0.55) / float(max(1, total_meshes)))
+                            end_r = 0.08 + 0.86 * ((float(idx) + 1.0) / float(max(1, total_meshes)))
+
+                            if use_memory_only:
+                                rec_msg = lang.Lang(
+                                    en="[{0}/{1}] {2} : Caching weights in memory (RAM)...",
+                                    ja=u"[{0}/{1}] {2} : ウェイトをメモリ (RAM) へ退避中...",
+                                ).output().format(idx + 1, total_meshes, short_name)
+                            else:
+                                rec_msg = lang.Lang(
+                                    en="[{0}/{1}] {2} : Recording weights to JSON...",
+                                    ja=u"[{0}/{1}] {2} : ウェイトを JSON へ記録中...",
+                                ).output().format(idx + 1, total_meshes, short_name)
+
+                            prog.update_progress(
+                                start_r,
+                                message=rec_msg,
+                                current_item=idx,
+                                force=True,
+                            )
+                            if use_memory_only:
+                                save_path, payload = export_mesh_skin_memory(
+                                    mesh_long,
+                                    saved_frame=saved_frame,
+                                    edit_frame=edit_frame,
+                                )
+                            else:
+                                save_path, payload = export_mesh_skin_json(
+                                    mesh_long,
+                                    saved_frame=saved_frame,
+                                    edit_frame=edit_frame,
+                                )
+                            prog.update_progress(
+                                mid_r,
+                                message=lang.Lang(
+                                    en="[{0}/{1}] {2} : Unbinding & freezing transforms...",
+                                    ja=u"[{0}/{1}] {2} : バインド解除・フリーズ中...",
+                                ).output().format(idx + 1, total_meshes, short_name),
+                                current_item=idx,
+                                force=True,
+                            )
+                            _detach_and_freeze_for_modeling(mesh_long)
+                            saved_paths.append(save_path)
+                            started_names.append("{0}({1}vtx)".format(payload["mesh_short"], payload["vertex_count"]))
+                            prog.update_progress(
+                                end_r,
+                                message=lang.Lang(
+                                    en="[{0}/{1}] {2} : Done",
+                                    ja=u"[{0}/{1}] {2} : 記録・解除完了",
+                                ).output().format(idx + 1, total_meshes, short_name),
+                                current_item=idx + 1,
+                            )
+                        cmds.select(target_meshes, replace=True)
+                    except Exception as exc:
+                        self._set_status(
+                            lang.Lang(en="Error: {0}", ja=u"エラー: {0}").output().format(exc),
+                            error=True,
+                        )
+                        raise
+                    finally:
+                        cmds.undoInfo(closeChunk=True)
+                finally:
+                    self._restore_auto_keyframe_state(prev_autokey)
+
+            if not use_memory_only and saved_paths:
+                # 今回全対象メッシュを JSON へ保存完了したためウェイト変更フラグを解除する
+                clear_weights_modified()
+
+            prog.update_progress(
+                0.96,
+                message=lang.Lang(
+                    en="Updating list & applying symmetry settings...",
+                    ja=u"一覧更新・シンメトリ設定を適用中...",
+                ).output(),
+                current_item=total_meshes,
+                force=True,
+            )
+            self.reload_record_list(select_paths=saved_paths)
+            sym_applied = self._apply_symmetry_setting_for_start()
+            prog.finish_and_close(
+                lang.Lang(en="Start completed.", ja=u"修正開始が完了しました。").output()
+            )
+        if use_memory_only:
+            short_msg = lang.Lang(
+                en="Ready ({0} mesh(es)): Cached in RAM (No JSON written) & unbound.",
+                ja=u"修正開始（{0} メッシュ）：RAM保持（JSON保存なし）・解除完了。",
+            ).output().format(len(started_names))
+        else:
+            short_msg = lang.Lang(
+                en="Ready ({0} mesh(es)): Weights recorded & unbound.",
+                ja=u"修正開始（{0} メッシュ）：ウェイト記録・解除完了。",
+            ).output().format(len(started_names))
         if used_cached_joints:
             short_msg += lang.Lang(
                 en=" | From saved joint",
@@ -810,7 +1374,37 @@ class ModelBoneTabMixin(object):
                 en=" | Frame: {0} -> {1}",
                 ja=u" ｜ フレーム: {0} → {1}",
             ).output().format(_format_frame_value(saved_frame), _format_frame_value(edit_frame))
+        sym_detail_line = None
+        if sym_applied is not None:
+            if sym_applied["enabled"]:
+                sp_label = (
+                    lang.Lang(en="Object", ja=u"オブジェクト").output()
+                    if sym_applied["space"] == "object"
+                    else lang.Lang(en="World", ja=u"ワールド").output()
+                )
+                ax_label = sym_applied["axis"].upper()
+                short_msg += lang.Lang(
+                    en=" | Symmetry: {0} {1}",
+                    ja=u" ｜ シンメトリ: {0} {1}",
+                ).output().format(sp_label, ax_label)
+                sym_detail_line = lang.Lang(
+                    en="Symmetry applied: ON ({0} / {1})",
+                    ja=u"シンメトリ設定: ON（{0} / {1}）",
+                ).output().format(sp_label, ax_label)
+            else:
+                short_msg += lang.Lang(
+                    en=" | Symmetry: OFF",
+                    ja=u" ｜ シンメトリ: OFF",
+                ).output()
+                sym_detail_line = lang.Lang(
+                    en="Symmetry applied: OFF",
+                    ja=u"シンメトリ設定: OFF",
+                ).output()
         detail_lines = []
+        if memory_fallback_reason:
+            detail_lines.append(memory_fallback_reason)
+        if sym_detail_line:
+            detail_lines.append(sym_detail_line)
         if used_cached_joints and self._cached_joints:
             detail_lines.append(
                 lang.Lang(
@@ -876,15 +1470,19 @@ class ModelBoneTabMixin(object):
             )
 
     def delete_selected_record(self):
-        """一覧で選択中の JSON バックアップファイルを削除する。"""
+        """一覧で選択中のバックアップ（JSON ファイルまたはメモリ保持データ）を削除する。"""
         recs = self._get_selected_records()
         if not recs:
             return
         deleted = 0
         try:
             for rec in recs:
-                if os.path.exists(rec["path"]):
-                    os.remove(rec["path"])
+                rec_path = rec["path"]
+                if is_memory_record_path(rec_path):
+                    if delete_memory_record(rec_path):
+                        deleted += 1
+                elif os.path.exists(rec_path):
+                    os.remove(rec_path)
                     deleted += 1
             self.reload_record_list()
             self._set_status(
@@ -971,74 +1569,183 @@ class ModelBoneTabMixin(object):
         restored_frame_val = None
 
         prev_autokey = self._disable_auto_keyframe_temporarily()
-        try:
-            # 再バインドは必ず基準（0）フレーム上で実行し、仮ポーズのままバインドされる事故を防ぐ
-            if use_frame_restore:
+        total_pairs = len(pairs)
+        stage_labels = {
+            "detach_freeze": lang.Lang(
+                en="Unbinding & freezing transforms...",
+                ja=u"既存バインド解除・フリーズ中...",
+            ).output(),
+            "rebind": lang.Lang(
+                en="Rebinding skinCluster...",
+                ja=u"スキンクラスタを再バインド中...",
+            ).output(),
+            "restore_index": lang.Lang(
+                en="Restoring weights by vertex index...",
+                ja=u"インデックス対応でウェイトを復元中...",
+            ).output(),
+            "restore_surface": lang.Lang(
+                en="Computing weights by surface interpolation...",
+                ja=u"サーフェス補間でウェイトを計算中...",
+            ).output(),
+            "apply_weights": lang.Lang(
+                en="Applying weights to all vertices...",
+                ja=u"全頂点へウェイトを一括適用中...",
+            ).output(),
+            "smooth": lang.Lang(
+                en="Smoothing modified vertices...",
+                ja=u"追加・移動頂点へスムースを適用中...",
+            ).output(),
+            "done": lang.Lang(
+                en="Saving JSON status...",
+                ja=u"JSON 状態を更新中...",
+            ).output(),
+        }
+        prog_title = lang.Lang(
+            en="Finishing & Restoring Weights...",
+            ja=u"修正完了（再バインド＆復元）を実行中...",
+        ).output()
+        with progress_dialog.ModelEditProgressDialog(
+            title=prog_title,
+            total_items=total_pairs,
+            parent=self,
+        ) as prog:
+            with self._suspend_maya_ui_during_batch():
                 try:
-                    cur_frame = float(cmds.currentTime(query=True))
-                    if abs(cur_frame - edit_frame) > 1e-6:
-                        cmds.currentTime(edit_frame, edit=True)
-                except Exception as exc:
-                    print("ModelEdit pre-restore frame switch warning:", exc)
-
-            cmds.undoInfo(openChunk=True, chunkName="SIWE_FinishModelEdit")
-            try:
-                cmds.selectMode(object=True)
-                for rec, target_mesh in pairs:
-                    try:
-                        with open(rec["path"], "r") as fp:
-                            payload = json.load(fp)
-                        if saved_frame_to_restore is None and payload.get("saved_frame") is not None:
-                            saved_frame_to_restore = float(payload["saved_frame"])
-                        result = finish_modeling_and_restore(
-                            target_mesh,
-                            payload,
-                            restore_mode=restore_mode,
-                            smooth_iters=smooth_iters,
-                            clean_orphaned_bind_pose=clean_bind_pose,
+                    # 再バインドは必ず基準（0）フレーム上で実行し、仮ポーズのままバインドされる事故を防ぐ
+                    if use_frame_restore:
+                        prog.update_progress(
+                            0.02,
+                            message=lang.Lang(
+                                en="Switching to reference frame before rebind...",
+                                ja=u"再バインドのため基準フレームへ移動中...",
+                            ).output(),
+                            current_item=0,
+                            force=True,
                         )
-                        payload["status"] = "restored"
-                        payload["mesh_long"] = target_mesh
-                        with open(rec["path"], "w") as fp:
-                            json.dump(payload, fp)
+                        try:
+                            cur_frame = float(cmds.currentTime(query=True))
+                            if abs(cur_frame - edit_frame) > 1e-6:
+                                cmds.currentTime(edit_frame, edit=True)
+                        except Exception as exc:
+                            print("ModelEdit pre-restore frame switch warning:", exc)
 
-                        restored_paths.append(rec["path"])
-                        restored_meshes.append(target_mesh)
-                        total_missing_bones += len(result["missing_infs"])
-                        max_moved_joints = max(max_moved_joints, int(result.get("moved_joints", 0)))
-
-                        m_tag = u"Idx" if result["method"] == "index" else u"Surf"
-                        summaries.append(
-                            "{0} ({1}->{2} / {3})".format(
-                                target_mesh.split("|")[-1],
-                                result["orig_vtx_count"],
-                                result["new_vtx_count"],
-                                m_tag,
+                    cmds.undoInfo(openChunk=True, chunkName="SIWE_FinishModelEdit")
+                    try:
+                        cmds.selectMode(object=True)
+                        span_r = 0.90 / float(max(1, total_pairs))
+                        for idx, (rec, target_mesh) in enumerate(pairs):
+                            short_name = target_mesh.split("|")[-1]
+                            base_r = 0.04 + span_r * float(idx)
+                            prog.update_progress(
+                                base_r,
+                                message=lang.Lang(
+                                    en="[{0}/{1}] {2} : Loading JSON backup...",
+                                    ja=u"[{0}/{1}] {2} : JSON バックアップを読み込み中...",
+                                ).output().format(idx + 1, total_pairs, short_name),
+                                current_item=idx,
+                                force=True,
                             )
-                        )
-                    except Exception as mesh_exc:
-                        # 1 メッシュ失敗しても残りの全メッシュの再バインドを必ず継続する
-                        failed_meshes.append((target_mesh.split("|")[-1], str(mesh_exc)))
-                        print("ModelEdit restore mesh error:", target_mesh, mesh_exc)
-                if restored_meshes:
-                    cmds.select(restored_meshes, replace=True)
-            finally:
-                cmds.undoInfo(closeChunk=True)
+                            try:
+                                payload = load_record_payload(rec["path"])
+                                if saved_frame_to_restore is None and payload.get("saved_frame") is not None:
+                                    saved_frame_to_restore = float(payload["saved_frame"])
 
-            # 全メッシュのウェイト復元完了後、事前に記録した元フレームへ復帰する
-            if use_frame_restore:
-                if saved_frame_to_restore is None:
-                    saved_frame_to_restore = self._saved_frame
-                if saved_frame_to_restore is not None:
-                    try:
-                        cmds.currentTime(saved_frame_to_restore, edit=True)
-                        restored_frame_val = saved_frame_to_restore
-                    except Exception as exc:
-                        print("ModelEdit restore frame warning:", exc)
-        finally:
-            self._restore_auto_keyframe_state(prev_autokey)
+                                def _on_mesh_progress(sub_ratio, stage_key, _idx=idx, _base_r=base_r, _short=short_name):
+                                    st_txt = stage_labels.get(stage_key, stage_key)
+                                    prog.update_progress(
+                                        _base_r + span_r * float(sub_ratio),
+                                        message="[{0}/{1}] {2} : {3}".format(_idx + 1, total_pairs, _short, st_txt),
+                                        current_item=_idx,
+                                        force=(stage_key != "restore_surface"),
+                                    )
 
-        self.reload_record_list(select_paths=restored_paths)
+                                result = finish_modeling_and_restore(
+                                    target_mesh,
+                                    payload,
+                                    restore_mode=restore_mode,
+                                    smooth_iters=smooth_iters,
+                                    clean_orphaned_bind_pose=clean_bind_pose,
+                                    progress_callback=_on_mesh_progress,
+                                )
+                                payload["status"] = "restored"
+                                payload["mesh_long"] = target_mesh
+                                save_record_payload(rec["path"], payload)
+
+                                restored_paths.append(rec["path"])
+                                restored_meshes.append(target_mesh)
+                                total_missing_bones += len(result["missing_infs"])
+                                max_moved_joints = max(max_moved_joints, int(result.get("moved_joints", 0)))
+
+                                m_tag = u"Idx" if result["method"] == "index" else u"Surf"
+                                summaries.append(
+                                    "{0} ({1}->{2} / {3})".format(
+                                        short_name,
+                                        result["orig_vtx_count"],
+                                        result["new_vtx_count"],
+                                        m_tag,
+                                    )
+                                )
+                                prog.update_progress(
+                                    base_r + span_r,
+                                    message=lang.Lang(
+                                        en="[{0}/{1}] {2} : Restored",
+                                        ja=u"[{0}/{1}] {2} : 復元完了",
+                                    ).output().format(idx + 1, total_pairs, short_name),
+                                    current_item=idx + 1,
+                                )
+                            except Exception as mesh_exc:
+                                # 1 メッシュ失敗しても残りの全メッシュの再バインドを必ず継続する
+                                failed_meshes.append((short_name, str(mesh_exc)))
+                                print("ModelEdit restore mesh error:", target_mesh, mesh_exc)
+                                prog.update_progress(
+                                    base_r + span_r,
+                                    message=lang.Lang(
+                                        en="[{0}/{1}] {2} : Failed (continuing...)",
+                                        ja=u"[{0}/{1}] {2} : 失敗（次のメッシュへ続行）",
+                                    ).output().format(idx + 1, total_pairs, short_name),
+                                    current_item=idx + 1,
+                                    force=True,
+                                )
+                        if restored_meshes:
+                            cmds.select(restored_meshes, replace=True)
+                    finally:
+                        cmds.undoInfo(closeChunk=True)
+
+                    # 全メッシュのウェイト復元完了後、事前に記録した元フレームへ復帰する
+                    if use_frame_restore:
+                        if saved_frame_to_restore is None:
+                            saved_frame_to_restore = self._saved_frame
+                        if saved_frame_to_restore is not None:
+                            prog.update_progress(
+                                0.96,
+                                message=lang.Lang(
+                                    en="Restoring original timeline frame...",
+                                    ja=u"元のフレームへ復帰中...",
+                                ).output(),
+                                current_item=total_pairs,
+                                force=True,
+                            )
+                            try:
+                                cmds.currentTime(saved_frame_to_restore, edit=True)
+                                restored_frame_val = saved_frame_to_restore
+                            except Exception as exc:
+                                print("ModelEdit restore frame warning:", exc)
+                finally:
+                    self._restore_auto_keyframe_state(prev_autokey)
+
+            prog.update_progress(
+                0.98,
+                message=lang.Lang(
+                    en="Refreshing backup list...",
+                    ja=u"バックアップ一覧を更新中...",
+                ).output(),
+                current_item=total_pairs,
+                force=True,
+            )
+            self.reload_record_list(select_paths=restored_paths)
+            prog.finish_and_close(
+                lang.Lang(en="Restore completed.", ja=u"再バインド・復元が完了しました。").output()
+            )
 
         short_msg = lang.Lang(
             en="Restored {0} mesh(es)",

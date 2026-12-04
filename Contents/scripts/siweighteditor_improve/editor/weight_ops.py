@@ -1698,6 +1698,12 @@ class EditorWeightOpsMixin(object):
         )
         # 焼き込みコマンド実行
         cmds.bakeSkinWeightImprove(rb=realbake, iu=ignoreundo)
+        if realbake:
+            try:
+                from ..tools.model_edit import core as model_edit_core
+                model_edit_core.mark_weights_modified("SIWeightEditor")
+            except Exception:
+                pass
 
     change_flag = False
     press_start_data = None

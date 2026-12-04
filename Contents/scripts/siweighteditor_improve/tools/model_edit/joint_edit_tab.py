@@ -632,7 +632,7 @@ class JointEditTabMixin(object):
 
     def _on_viewport_selection_changed_for_radius(self):
         """Maya の SelectionChanged 通知を受けて Radius / LRA UI を現在選択へ同期する。"""
-        if self._radius_undo_open or self._lra_undo_open:
+        if getattr(self, "_batch_running", False) or self._radius_undo_open or self._lra_undo_open:
             return
         self._lra_skinned_warned_joints.clear()
         try:
