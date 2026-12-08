@@ -1142,13 +1142,21 @@ class EditorViewControllerMixin(object):
 
     def open_model_edit_window(self):
         """簡易モデリング修正（ウェイト保護・補間復元）ウィンドウを開く。"""
-        win = getattr(self, 'model_edit_window', None)
+        win = model_edit_window.get_active_model_edit_window() or getattr(self, 'model_edit_window', None)
         if win is not None:
             try:
-                if win.isVisible():
+                is_alive = (not hasattr(qt, 'shiboken')) or qt.shiboken.isValid(win)
+                if is_alive and (not getattr(win, '_closed_flag', False)):
+                    win.editor = self
+                    self.model_edit_window = win
                     win.reload_record_list()
                     if hasattr(win, 'reload_pose_record_list'):
                         win.reload_pose_record_list()
+                    ws_ctrl = getattr(win, 'WORKSPACE_CONTROL_NAME', '')
+                    if getattr(win, '_is_workspace_docked', False) and ws_ctrl and cmds.workspaceControl(ws_ctrl, exists=True):
+                        cmds.workspaceControl(ws_ctrl, edit=True, restore=True)
+                    else:
+                        win.show()
                     win.raise_()
                     win.activateWindow()
                     return
@@ -1164,10 +1172,7 @@ class EditorViewControllerMixin(object):
         except Exception:
             pass
 
-        self.model_edit_window = model_edit_window.ModelEditWindow(self)
-        self.model_edit_window.show()
-        self.model_edit_window.raise_()
-        self.model_edit_window.activateWindow()
+        self.model_edit_window = model_edit_window.show_model_edit_window(editor_window=self)
 
     def toggle_keep_bone(self):
         """Keep Bone の ON/OFF 切替時に記憶状態と表示を更新する。"""

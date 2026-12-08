@@ -34,18 +34,22 @@ from .core import (
     delete_memory_record,
     export_mesh_skin_json,
     export_mesh_skin_memory,
+    find_disk_json_for_mesh,
     finish_modeling_and_restore,
     get_memory_records,
+    get_reused_json_editing_info,
     has_any_disk_json_backup,
     has_mesh_weights_changed_since_json,
     is_memory_record_path,
     is_weights_modified,
     load_model_edit_prefs,
     load_record_payload,
+    mark_reused_json_editing,
     mark_weights_modified,
     normalize_record_key,
     save_model_edit_prefs,
     save_record_payload,
+    unmark_reused_json_editing,
 )
 
 class ModelBoneTabMixin(object):
@@ -134,6 +138,9 @@ class ModelBoneTabMixin(object):
 
         # メモリ (RAM) 保持モード（JSON を SSD へ書かず高速退避・初回未保存時／ウェイト調整後は選択不可）
         sym_prefs = load_model_edit_prefs()
+        saved_skip_weight_save = bool(sym_prefs.get("skip_weight_save", False))
+        saved_memory_only = bool(sym_prefs.get("memory_only", False)) and (not saved_skip_weight_save)
+
         self.memory_only_chk = QCheckBox(
             lang.Lang(
                 en="Keep weights in memory (RAM) without saving JSON (Fast / No SSD write; cleared on Maya exit)",
@@ -142,11 +149,32 @@ class ModelBoneTabMixin(object):
         )
         self._syncing_memory_chk = True
         try:
-            self.memory_only_chk.setChecked(bool(sym_prefs.get("memory_only", False)))
+            self.memory_only_chk.setChecked(saved_memory_only)
         finally:
             self._syncing_memory_chk = False
         self.memory_only_chk.toggled.connect(self._on_memory_only_toggled)
         step1_layout.addWidget(self.memory_only_chk)
+
+        # ウェイト値を保存せず既存 JSON を再利用してモデル修正するモード（未保存・不一致時は安全のため自動保存）
+        self.skip_weight_save_chk = QCheckBox(
+            lang.Lang(
+                en="Modify model without saving weights (Reuse existing JSON; auto-saves if missing or changed)",
+                ja=u"ウェイト値を保存せずにモデルを修正する（既存 JSON を再利用 / 未保存・変更時は自動保存）",
+            ).output()
+        )
+        self.skip_weight_save_chk.setToolTip(
+            lang.Lang(
+                en="Skips saving JSON when a matching disk JSON already exists for each mesh.\nSafety guard: Automatically saves JSON if no backup exists yet or if current weights differ from the saved JSON.",
+                ja=u"保存済み JSON と現在のウェイト値が一致しているメッシュは JSON 保存をスキップし、既存 JSON を再利用して復元します。\n事故防止のため、JSON が未保存またはウェイト値が変更されているメッシュは自動的に JSON へ保存します。",
+            ).output()
+        )
+        self._syncing_skip_save_chk = True
+        try:
+            self.skip_weight_save_chk.setChecked(saved_skip_weight_save)
+        finally:
+            self._syncing_skip_save_chk = False
+        self.skip_weight_save_chk.toggled.connect(self._on_skip_weight_save_toggled)
+        step1_layout.addWidget(self.skip_weight_save_chk)
 
         # 修正開始時のシンメトリ自動設定行（初期状態 OFF / 設定を JSON へ記録）
         sym_row = QHBoxLayout()
@@ -491,12 +519,26 @@ class ModelBoneTabMixin(object):
                     data = json.load(fp)
                 if "weights" not in data or "influences" not in data:
                     continue
+                reused_info = get_reused_json_editing_info(full_path)
+                is_reused = reused_info is not None
+                rec_status = "editing" if is_reused else data.get("status", "editing")
+                rec_mesh_long = (
+                    (reused_info.get("mesh_long") or data.get("mesh_long", ""))
+                    if is_reused
+                    else data.get("mesh_long", "")
+                )
+                rec_mesh_short = (
+                    (reused_info.get("mesh_short") or data.get("mesh_short", fname))
+                    if is_reused
+                    else data.get("mesh_short", fname)
+                )
                 records.append({
                     "path": full_path,
                     "is_memory": False,
-                    "mesh_short": data.get("mesh_short", fname),
-                    "mesh_long": data.get("mesh_long", ""),
-                    "status": data.get("status", "editing"),
+                    "is_reused": is_reused,
+                    "mesh_short": rec_mesh_short,
+                    "mesh_long": rec_mesh_long,
+                    "status": rec_status,
                     "vertex_count": int(data.get("vertex_count", 0)),
                     "bone_count": len(data.get("influences") or []),
                     "saved_at": data.get("saved_at", ""),
@@ -539,6 +581,7 @@ class ModelBoneTabMixin(object):
 
             is_editing = rec["status"] == "editing"
             is_mem = bool(rec.get("is_memory", False))
+            is_reused = bool(rec.get("is_reused", False))
             if is_mem:
                 status_text = (
                     lang.Lang(en="Editing [RAM]", ja=u"修正中 [RAM]").output()
@@ -546,6 +589,9 @@ class ModelBoneTabMixin(object):
                     else lang.Lang(en="Restored [RAM]", ja=u"復元済 [RAM]").output()
                 )
                 status_color = QColor(115, 220, 255) if is_editing else QColor(140, 235, 200)
+            elif is_reused and is_editing:
+                status_text = lang.Lang(en="Editing [Reuse]", ja=u"修正中 [再利用]").output()
+                status_color = QColor(180, 225, 130)
             else:
                 status_text = (
                     lang.Lang(en="Editing", ja=u"修正中").output()
@@ -583,12 +629,36 @@ class ModelBoneTabMixin(object):
 
         self._update_combine_button_state()
         self._update_memory_only_checkbox_state()
+        if hasattr(self, "_update_helper_bone_session_banner"):
+            self._update_helper_bone_session_banner()
 
     def _on_memory_only_toggled(self, checked):
-        """メモリ保持チェックボックス変更時に設定を記録する。"""
+        """メモリ保持チェックボックス変更時に設定を記録し、再利用モードと排他制御する。"""
         if getattr(self, "_syncing_memory_chk", False):
             return
-        save_model_edit_prefs({"memory_only": bool(checked)})
+        updates = {"memory_only": bool(checked)}
+        if checked and hasattr(self, "skip_weight_save_chk") and self.skip_weight_save_chk.isChecked():
+            self._syncing_skip_save_chk = True
+            try:
+                self.skip_weight_save_chk.setChecked(False)
+            finally:
+                self._syncing_skip_save_chk = False
+            updates["skip_weight_save"] = False
+        save_model_edit_prefs(updates)
+
+    def _on_skip_weight_save_toggled(self, checked):
+        """ウェイト保存スキップ（既存 JSON 再利用）チェックボックス変更時に設定を記録し、メモリ保持モードと排他制御する。"""
+        if getattr(self, "_syncing_skip_save_chk", False):
+            return
+        updates = {"skip_weight_save": bool(checked)}
+        if checked and hasattr(self, "memory_only_chk") and self.memory_only_chk.isChecked():
+            self._syncing_memory_chk = True
+            try:
+                self.memory_only_chk.setChecked(False)
+            finally:
+                self._syncing_memory_chk = False
+            updates["memory_only"] = False
+        save_model_edit_prefs(updates)
 
     def _update_memory_only_checkbox_state(self):
         """ディスク JSON の存在有無とウェイト変更状態に応じてメモリ保持チェックの有効状態を制御する。"""
@@ -772,9 +842,42 @@ class ModelBoneTabMixin(object):
             except Exception:
                 pass
 
+    @staticmethod
+    def _restore_locked_outliners_if_needed():
+        """旧処理等で mainListConnection が lockedList* のまま残留したアウトライナーがあれば worldList へ修復する。"""
+        try:
+            if cmds.about(batch=True):
+                return
+        except Exception:
+            return
+        try:
+            panels = cmds.getPanel(type="outlinerPanel") or []
+        except Exception:
+            panels = []
+        for panel in panels:
+            try:
+                ed_name = cmds.outlinerPanel(panel, query=True, outlinerEditor=True)
+            except Exception:
+                ed_name = None
+            if not ed_name:
+                continue
+            try:
+                mlc = cmds.outlinerEditor(ed_name, query=True, mainListConnection=True) or ""
+            except Exception:
+                mlc = ""
+            if str(mlc).startswith("lockedList"):
+                try:
+                    cmds.outlinerEditor(ed_name, edit=True, unlockMainConnection=True)
+                except Exception:
+                    pass
+                try:
+                    cmds.outlinerEditor(ed_name, edit=True, mainListConnection="worldList")
+                except Exception:
+                    pass
+
     @contextlib.contextmanager
     def _suspend_maya_ui_during_batch(self):
-        """一括処理中にアウトライナーのハイライト点滅・ビューポート再描画・不要な選択連動を一時停止する。"""
+        """一括処理中に不要な選択監視ジョブとビューポート再描画を一時停止する（アウトライナー接続はロックしない）。"""
         prev_batch = bool(getattr(self, "_batch_running", False))
         self._batch_running = True
 
@@ -792,9 +895,6 @@ class ModelBoneTabMixin(object):
             except Exception:
                 editor_job_paused = False
 
-        locked_outliners = []
-        paused_widgets = []
-        seen_widget_ids = set()
         refresh_suspended_here = False
         is_batch_mode = False
         try:
@@ -802,72 +902,16 @@ class ModelBoneTabMixin(object):
         except Exception:
             is_batch_mode = False
 
-        if not is_batch_mode:
+        if (not is_batch_mode) and (not prev_batch):
             try:
-                panels = cmds.getPanel(type="outlinerPanel") or []
-            except Exception:
-                panels = []
-
-            for panel in panels:
-                editor_name = None
-                try:
-                    editor_name = cmds.outlinerPanel(panel, query=True, outlinerEditor=True)
-                except Exception:
-                    editor_name = None
-
-                # アウトライナーの選択接続更新を一時ロックしてジョイントハイライト点滅を防ぐ
-                if editor_name:
-                    try:
-                        prev_lock = bool(cmds.outlinerEditor(editor_name, query=True, lockMainConnection=True))
-                        if not prev_lock:
-                            cmds.outlinerEditor(editor_name, edit=True, lockMainConnection=True)
-                            locked_outliners.append((editor_name, prev_lock))
-                    except Exception:
-                        pass
-
-                # アウトライナーの Qt ウィジェット再描画も一時停止して画面のチラつきを抑える
-                for ctrl_name in (panel, editor_name):
-                    if not ctrl_name:
-                        continue
-                    try:
-                        ptr = omui.MQtUtil.findControl(ctrl_name)
-                        if not ptr:
-                            continue
-                        ptr_int = int(ptr)
-                        if ptr_int in seen_widget_ids:
-                            continue
-                        seen_widget_ids.add(ptr_int)
-                        widget = qt.shiboken.wrapInstance(ptr_int, QWidget)
-                        if widget is not None:
-                            prev_upd = bool(widget.updatesEnabled())
-                            if prev_upd:
-                                widget.setUpdatesEnabled(False)
-                                paused_widgets.append((widget, prev_upd))
-                    except Exception:
-                        pass
-
-            try:
-                already_suspended = bool(cmds.refresh(query=True, suspend=True))
-                if not already_suspended:
-                    cmds.refresh(suspend=True)
-                    refresh_suspended_here = True
+                cmds.refresh(suspend=True)
+                refresh_suspended_here = True
             except Exception:
                 refresh_suspended_here = False
 
         try:
             yield
         finally:
-            for ed_name, prev_lock in locked_outliners:
-                try:
-                    cmds.outlinerEditor(ed_name, edit=True, lockMainConnection=prev_lock)
-                except Exception:
-                    pass
-            for widget, prev_upd in paused_widgets:
-                try:
-                    widget.setUpdatesEnabled(prev_upd)
-                    widget.update()
-                except Exception:
-                    pass
             if refresh_suspended_here:
                 try:
                     cmds.refresh(suspend=False)
@@ -877,6 +921,8 @@ class ModelBoneTabMixin(object):
                     cmds.refresh()
                 except Exception:
                     pass
+            # 旧バージョン実行などで lockedList* が残留していれば worldList へ自動修復する
+            self._restore_locked_outliners_if_needed()
             self._batch_running = prev_batch
             if (
                 editor_job_paused
@@ -1165,10 +1211,18 @@ class ModelBoneTabMixin(object):
         saved_paths = []
         started_names = []
         memory_fallback_reason = None
+        reused_count = 0
+        auto_saved_count = 0
+        auto_saved_reasons = []
 
         self._update_memory_only_checkbox_state()
+        use_skip_weight_save = bool(
+            hasattr(self, "skip_weight_save_chk")
+            and self.skip_weight_save_chk.isChecked()
+        )
         use_memory_only = bool(
-            hasattr(self, "memory_only_chk")
+            (not use_skip_weight_save)
+            and hasattr(self, "memory_only_chk")
             and self.memory_only_chk.isEnabled()
             and self.memory_only_chk.isChecked()
         )
@@ -1281,7 +1335,12 @@ class ModelBoneTabMixin(object):
                             mid_r = 0.08 + 0.86 * ((float(idx) + 0.55) / float(max(1, total_meshes)))
                             end_r = 0.08 + 0.86 * ((float(idx) + 1.0) / float(max(1, total_meshes)))
 
-                            if use_memory_only:
+                            if use_skip_weight_save:
+                                rec_msg = lang.Lang(
+                                    en="[{0}/{1}] {2} : Checking saved JSON weights...",
+                                    ja=u"[{0}/{1}] {2} : 保存済み JSON とのウェイト一致を確認中...",
+                                ).output().format(idx + 1, total_meshes, short_name)
+                            elif use_memory_only:
                                 rec_msg = lang.Lang(
                                     en="[{0}/{1}] {2} : Caching weights in memory (RAM)...",
                                     ja=u"[{0}/{1}] {2} : ウェイトをメモリ (RAM) へ退避中...",
@@ -1298,18 +1357,83 @@ class ModelBoneTabMixin(object):
                                 current_item=idx,
                                 force=True,
                             )
-                            if use_memory_only:
+                            if use_skip_weight_save:
+                                existing_json = find_disk_json_for_mesh(mesh_long)
+                                if existing_json:
+                                    changed, reason_code = has_mesh_weights_changed_since_json(
+                                        mesh_long,
+                                        json_path=existing_json,
+                                    )
+                                else:
+                                    changed, reason_code = True, "no_json"
+
+                                if not changed:
+                                    # 既存 JSON と一致しているためディスク書き込みを行わず再利用マークのみ付与する
+                                    mark_reused_json_editing(
+                                        existing_json,
+                                        mesh_long=mesh_long,
+                                        saved_frame=saved_frame,
+                                        edit_frame=edit_frame,
+                                    )
+                                    save_path = existing_json
+                                    try:
+                                        vtx_cnt = int(cmds.polyEvaluate(mesh_long, vertex=True) or 0)
+                                    except Exception:
+                                        vtx_cnt = 0
+                                    reused_count += 1
+                                    entry_label = "{0}({1}vtx) [{2}]".format(
+                                        short_name,
+                                        vtx_cnt,
+                                        lang.Lang(en="Reuse", ja=u"再利用").output(),
+                                    )
+                                else:
+                                    prog.update_progress(
+                                        start_r + (mid_r - start_r) * 0.4,
+                                        message=lang.Lang(
+                                            en="[{0}/{1}] {2} : Auto-saving weights to JSON...",
+                                            ja=u"[{0}/{1}] {2} : 差分・未保存を検出したため JSON へ自動保存中...",
+                                        ).output().format(idx + 1, total_meshes, short_name),
+                                        current_item=idx,
+                                        force=True,
+                                    )
+                                    save_path, payload = export_mesh_skin_json(
+                                        mesh_long,
+                                        saved_frame=saved_frame,
+                                        edit_frame=edit_frame,
+                                    )
+                                    unmark_reused_json_editing(save_path)
+                                    auto_saved_count += 1
+                                    if reason_code == "no_json":
+                                        r_txt = lang.Lang(en="no JSON yet", ja=u"JSON 未保存").output()
+                                    elif reason_code == "vertex_count_changed":
+                                        r_txt = lang.Lang(en="vertex count changed", ja=u"頂点数変更").output()
+                                    elif reason_code == "influences_changed":
+                                        r_txt = lang.Lang(en="influences changed", ja=u"ボーン構成変更").output()
+                                    elif reason_code == "weights_changed":
+                                        r_txt = lang.Lang(en="weights changed", ja=u"ウェイト値変更").output()
+                                    else:
+                                        r_txt = lang.Lang(en="diff detected", ja=u"差分検出").output()
+                                    auto_saved_reasons.append("{0} ({1})".format(short_name, r_txt))
+                                    entry_label = "{0}({1}vtx) [{2}]".format(
+                                        payload["mesh_short"],
+                                        payload["vertex_count"],
+                                        lang.Lang(en="Auto-saved", ja=u"自動保存").output(),
+                                    )
+                            elif use_memory_only:
                                 save_path, payload = export_mesh_skin_memory(
                                     mesh_long,
                                     saved_frame=saved_frame,
                                     edit_frame=edit_frame,
                                 )
+                                entry_label = "{0}({1}vtx)".format(payload["mesh_short"], payload["vertex_count"])
                             else:
                                 save_path, payload = export_mesh_skin_json(
                                     mesh_long,
                                     saved_frame=saved_frame,
                                     edit_frame=edit_frame,
                                 )
+                                unmark_reused_json_editing(save_path)
+                                entry_label = "{0}({1}vtx)".format(payload["mesh_short"], payload["vertex_count"])
                             prog.update_progress(
                                 mid_r,
                                 message=lang.Lang(
@@ -1321,7 +1445,7 @@ class ModelBoneTabMixin(object):
                             )
                             _detach_and_freeze_for_modeling(mesh_long)
                             saved_paths.append(save_path)
-                            started_names.append("{0}({1}vtx)".format(payload["mesh_short"], payload["vertex_count"]))
+                            started_names.append(entry_label)
                             prog.update_progress(
                                 end_r,
                                 message=lang.Lang(
@@ -1342,8 +1466,8 @@ class ModelBoneTabMixin(object):
                 finally:
                     self._restore_auto_keyframe_state(prev_autokey)
 
-            if not use_memory_only and saved_paths:
-                # 今回全対象メッシュを JSON へ保存完了したためウェイト変更フラグを解除する
+            if (not use_memory_only) and saved_paths and ((not use_skip_weight_save) or auto_saved_count > 0):
+                # 今回対象メッシュを JSON へ保存完了したためウェイト変更フラグを解除する
                 clear_weights_modified()
 
             prog.update_progress(
@@ -1360,7 +1484,23 @@ class ModelBoneTabMixin(object):
             prog.finish_and_close(
                 lang.Lang(en="Start completed.", ja=u"修正開始が完了しました。").output()
             )
-        if use_memory_only:
+        if use_skip_weight_save:
+            if auto_saved_count == 0:
+                short_msg = lang.Lang(
+                    en="Ready ({0} mesh(es)): Reused existing JSON (No weight save) & unbound.",
+                    ja=u"修正開始（{0} メッシュ）：ウェイト保存なし（既存 JSON 再利用）・解除完了。",
+                ).output().format(reused_count)
+            elif reused_count == 0:
+                short_msg = lang.Lang(
+                    en="Ready ({0} mesh(es)): Auto-saved JSON (missing/changed weights) & unbound.",
+                    ja=u"修正開始（{0} メッシュ）：未保存・変更検出のため自動 JSON 保存・解除完了。",
+                ).output().format(auto_saved_count)
+            else:
+                short_msg = lang.Lang(
+                    en="Ready ({0} mesh(es)): Reused {1} / Auto-saved {2} & unbound.",
+                    ja=u"修正開始（{0} メッシュ）：再利用 {1} 件 ／ 自動 JSON 保存 {2} 件・解除完了。",
+                ).output().format(len(started_names), reused_count, auto_saved_count)
+        elif use_memory_only:
             short_msg = lang.Lang(
                 en="Ready ({0} mesh(es)): Cached in RAM (No JSON written) & unbound.",
                 ja=u"修正開始（{0} メッシュ）：RAM保持（JSON保存なし）・解除完了。",
@@ -1409,6 +1549,13 @@ class ModelBoneTabMixin(object):
         detail_lines = []
         if memory_fallback_reason:
             detail_lines.append(memory_fallback_reason)
+        if auto_saved_reasons:
+            detail_lines.append(
+                lang.Lang(
+                    en="Auto-saved JSON (safety guard): {0}",
+                    ja=u"安全ガードにより自動 JSON 保存したメッシュ: {0}",
+                ).output().format(", ".join(auto_saved_reasons))
+            )
         if sym_detail_line:
             detail_lines.append(sym_detail_line)
         if used_cached_joints and self._cached_joints:
@@ -1484,6 +1631,7 @@ class ModelBoneTabMixin(object):
         try:
             for rec in recs:
                 rec_path = rec["path"]
+                unmark_reused_json_editing(rec_path)
                 if is_memory_record_path(rec_path):
                     if delete_memory_record(rec_path):
                         deleted += 1
@@ -1653,8 +1801,12 @@ class ModelBoneTabMixin(object):
                             )
                             try:
                                 payload = load_record_payload(rec["path"])
-                                if saved_frame_to_restore is None and payload.get("saved_frame") is not None:
-                                    saved_frame_to_restore = float(payload["saved_frame"])
+                                reused_info = get_reused_json_editing_info(rec["path"])
+                                if saved_frame_to_restore is None:
+                                    if reused_info is not None and reused_info.get("saved_frame") is not None:
+                                        saved_frame_to_restore = float(reused_info["saved_frame"])
+                                    elif payload.get("saved_frame") is not None:
+                                        saved_frame_to_restore = float(payload["saved_frame"])
 
                                 def _on_mesh_progress(sub_ratio, stage_key, _idx=idx, _base_r=base_r, _short=short_name):
                                     st_txt = stage_labels.get(stage_key, stage_key)
@@ -1673,9 +1825,17 @@ class ModelBoneTabMixin(object):
                                     clean_orphaned_bind_pose=clean_bind_pose,
                                     progress_callback=_on_mesh_progress,
                                 )
-                                payload["status"] = "restored"
-                                payload["mesh_long"] = target_mesh
-                                save_record_payload(rec["path"], payload)
+                                if reused_info is not None:
+                                    # 既存 JSON 再利用モードでは状態が既に復元済み＆対象一致ならディスクへ書き戻さない
+                                    unmark_reused_json_editing(rec["path"])
+                                    if payload.get("status") != "restored" or payload.get("mesh_long") != target_mesh:
+                                        payload["status"] = "restored"
+                                        payload["mesh_long"] = target_mesh
+                                        save_record_payload(rec["path"], payload)
+                                else:
+                                    payload["status"] = "restored"
+                                    payload["mesh_long"] = target_mesh
+                                    save_record_payload(rec["path"], payload)
 
                                 restored_paths.append(rec["path"])
                                 restored_meshes.append(target_mesh)

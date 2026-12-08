@@ -2,13 +2,13 @@
 
 `README.md` に記載されている全機能を対象に、**Maya 2025〜2027（Python 3.11〜3.13 / PySide6・Qt6 / Maya 2022+ デフォーマ仕様）** での互換性・不具合を検証し、実施した修正および機能拡張の内容をまとめた一覧です。
 
-### マルチバージョン検証環境（全 50 スクリプト構文＆警告ゼロ確認済み）
+### マルチバージョン検証環境（全 59 スクリプト構文＆警告ゼロ確認済み）
 
 | Maya バージョン | Python | PySide6 / Qt6 | 構文エラー / 警告 | 備考 |
 | :--- | :--- | :--- | :---: | :--- |
-| **Maya 2025** | `3.11.4` | `6.5.3` | **0 / 0** | 全 50 `.py` ファイル確認済み・実機自動テスト（モデル修正 8 件・LRA／Freeze／単体ミラー 7 件・ポーズモデル修正 19 件・スライダー負荷対策・分割整合性監査）全 PASS |
-| **Maya 2026** | `3.11.9` | `6.5.3` | **0 / 0** | 全 50 `.py` ファイル確認済み・ポーズモデル修正 19 件テスト全 PASS |
-| **Maya 2027** | `3.13.9` | `6.8.3` | **0 / 0** | 全 50 `.py` ファイル構文・主要機能スモークテスト・ポーズモデル修正 19 件テスト全 PASS・フォーク元共存起動確認済み |
+| **Maya 2025** | `3.11.4` | `6.5.3` | **0 / 0** | 全 59 `.py` ファイル確認済み・実機自動テスト（モデル修正 8 件・LRA／Freeze／単体ミラー 7 件・ポーズモデル修正 19 件・スキップ保存＆アウトライナー修復 6 件・ウェイト無しボーン＆スカート 7 件・補助ボーン 5 件・スライダー負荷対策・分割整合性監査）全 PASS |
+| **Maya 2026** | `3.11.9` | `6.5.3` | **0 / 0** | 全 59 `.py` ファイル確認済み・スキップ保存＆アウトライナー修復 6 件・ウェイト無しボーン＆スカート 7 件・ポーズモデル修正 19 件・補助ボーン 5 件テスト全 PASS |
+| **Maya 2027** | `3.13.9` | `6.8.3` | **0 / 0** | 全 59 `.py` ファイル構文・スキップ保存＆アウトライナー修復 6 件・ウェイト無しボーン＆スカート 7 件・ポーズモデル修正 19 件・補助ボーン 5 件テスト全 PASS・フォーク元共存起動確認済み |
 
 ---
 
@@ -157,6 +157,9 @@ Maya 2025 互換化に続き、実務運用で発生した不具合の解消お�
 | **Model Edit モジュール分割** | 約 6,358 行の `model_edit_window.py` を `tools/model_edit/` パッケージ（コア＋6 タブ Mixin）＋ファサードへ分割し保守性を向上 | `tools/model_edit_window.py`, `tools/model_edit/*` |
 | **ポーズモデル修正タブ新設** | ポージング状態（例：190F）のまま頂点・トポロジを修正して Aポーズ（0F）へハイブリッド逆算復元＆再バインドする専用タブおよびパッケージを新設（Maya 2025〜2027 全 19 項目テスト PASS） | `tools/pose_model_edit/*`, `tools/model_edit_window.py`, `editor/view_controller.py` |
 | **スライダー高負荷・クラッシュ修正** | モデル修正＆再バインド後にウェイト調整スライダーが重くなり大きく動かすとクラッシュする不具合（毎ティック JSON 全件読込＋PySide6 `lambda` 接続）を解消 | `tools/model_edit/core.py`, `tools/model_edit/model_bone_tab.py`, `tools/pose_model_edit/*`, `editor/*` |
+| **ウェイト無しボーン一覧バインド＆足めり込み回避** | 全スキニングメッシュ基準でウェイト 0 ボーンを抽出する専用ウィンドウ、スカート／チェーン綺麗な自動ウェイト（最大インフルエンス 3・セーフウェイトハンマー付き）、2 カラム選択 UI ＆ `offsetParentMatrix` / `smoothStep` / `parentMatrix` / RBF / 揺れ別レイヤー構成を実装 | `tools/unweighted_bone_bind/*`, `tools/model_edit/bind_mirror_tab.py`, `tools/model_edit_window.py` |
+| **アウトライナー消失・ロック残留バグ修正** | `_suspend_maya_ui_during_batch()` 内の `outlinerEditor(lockMainConnection=True)` による `lockedList1` 固定・オブジェクト全非表示バグと `cmds.refresh(query=True, suspend=True)` 無効フラグを解消し、`worldList` 自己修復ガードを追加 | `tools/model_edit/model_bone_tab.py` |
+| **既存 JSON 再利用・ドッキング安定化** | ウェイト保存スキップ（既存 JSON 再利用＋自動保存安全ガード）を追加し、`workspaceControl` 埋め込み二重破棄防止と `Dock Enable`（既定 OFF）再起動安定化を実施（補助ボーンタブ `tools/helper_bone/` は一時非表示として収録） | `tools/model_edit/*`, `tools/model_edit_window.py`, `tools/helper_bone/*`, `qt.py`, `siweighteditor.py`, `editor/ui_builder.py` |
 
 ---
 
@@ -465,3 +468,26 @@ Maya 2025 互換化に続き、実務運用で発生した不具合の解消お�
     - `mark_weights_modified()` を状態変化時（初回 `False → True`）のみ通知する設計へ変更し、`_notify_weight_modified_listeners()` に破棄済み Qt オブジェクト（`shiboken.isValid`）の自動スキップ＆除去ガードを追加。
     - `_update_memory_only_checkbox_state()` / `_update_pose_memory_only_checkbox_state()` で `is_weights_modified()` が `True` の場合はディスク走査を一切行わず即時無効化するよう変更し、`has_any_disk_json_backup()` / `has_any_pose_disk_json()` も 1 件目の有効ファイル確認で即終了するよう高速化。
     - `weight_input_sld.valueChanged` をインライン `lambda` から名前付きスロット `_on_weight_slider_value_changed(self, _value=None)` へ統合し、`calc_cell_value()` に再入防止ガードを追加。スライダードラッグ中の `refresh_table_view()` はフォーカスを奪わず `viewport().update()` のみで軽量再描画するよう改善（Maya 2025 実機検証：大容量 JSON 5 件配置下で 500 回連続 `mark_weights_modified()` が `0.101 ms`・通知 1 回のみを確認済み）。
+
+---
+
+### 14. ウェイト無しボーン一覧バインド・アウトライナー消失バグ修正・既存 JSON 再利用モード
+
+- **ウェイト無しボーン一覧バインド ＆ スカート足めり込み回避ノード（`tools/unweighted_bone_bind/`）**
+  - 対象：`Contents/scripts/siweighteditor_improve/tools/unweighted_bone_bind/`（`__init__.py`、`core.py`、`window.py`、`collision_rig.py`、`collision_window.py` 新規）、`Contents/scripts/siweighteditor_improve/tools/model_edit/bind_mirror_tab.py`、`Contents/scripts/siweighteditor_improve/tools/model_edit_window.py`
+  - 内容：
+    - **ウェイト無しボーン一覧調査＆スカート自動ウェイト（`core.py` / `window.py`）**：`target_meshes=None` でシーン内の全スキニング済みメッシュを走査するため、ジャンパースカート等の一部メッシュだけを選択しても体側にウェイトがある指ボーン（例：`mia_LeftHandThumb1`）等が一覧へ誤混入しないよう保護。親子階層から任意本数・段数のチェーン（例：8 チェーン × 3 段）を自動グループ化し、0F 自動復帰、ボーン線分距離＋方位角クロスフェード（反対側漏れ防止）、最大インフルエンス数制限（既定 `3`）、独立メッシュ／選択頂点のみ保護モード、および選択範囲・対象ボーン限定で飛び値を均す `_apply_safe_weight_hammer()`（既定 ON）を実装。
+    - **足めり込み回避ノード次世代構成＆2 カラム UI（`collision_rig.py` / `collision_window.py`）**：左カラム＝対象スカートボーン一覧（チェーン連動チェック・検索・自動検出・ビューポート同期）、右カラム＝足ボーン一覧（左右 2 本必須チェック・自動検出・検索・左右入替）の 2 カラム UI へ刷新。付け根ごとの Null オフセットグループおよびオイラー駆動を廃止し、必要プラグイン（`quatNodes` / `matrixNodes`）自動ロードのうえ `offsetParentMatrix` 上で「太ももベクトルとチェーン外向き方向の内積 → Maya 標準 `smoothStep` 整形 → `axisAngleToQuat` ＋ `composeMatrix(useEulerRotation=False)` 純回転 → `parentMatrix` 両脚合成 → 直列 `blendMatrix`（届かないポーズ専用のガウス RBF 補正登録・削除）→ ピボット維持 `multMatrix`（$T(-p_0) \cdot M \cdot T(+p_0) \cdot M_{\text{origOPM}}$）」を構築。揺れは `rotateX/Y/Z` 専用の加算アニメーションレイヤー（`siwe_skirtSway_animLayer`）へ分離し、解除時は全 DG ノード・揺れレイヤー削除および元 `offsetParentMatrix`（旧オフセットグループ方式の互換解除含む）を厳密復元。
+
+- **アウトライナー上のオブジェクト全非表示バグの根本原因修正**
+  - 対象：`Contents/scripts/siweighteditor_improve/tools/model_edit/model_bone_tab.py`
+  - 原因：`_suspend_maya_ui_during_batch()` 内で `cmds.outlinerEditor(ed_name, edit=True, lockMainConnection=True)` を呼んだ結果、`mainListConnection` が `lockedList1` に切り替わったまま復元時にも無効な `lockMainConnection=False` や `cmds.refresh(query=True, suspend=True)`（`TypeError: Invalid flag 'query'`）で解除に失敗し、すべてのアウトライナーパネルが `lockedList1` 固定になってシーン内オブジェクトが一切表示されなくなっていた。
+  - 修正内容：`_suspend_maya_ui_during_batch()` から `lockMainConnection` 操作および Outliner への `setUpdatesEnabled(False)` を撤廃して選択監視ジョブ停止と `cmds.refresh(suspend=True / False)` のみを正しく行うよう修正し、さらに過去にロックされた状態のアウトライナーが残っていても処理後に `unlockMainConnection=True` ＋ `mainListConnection="worldList"` へ自動修復する `_restore_locked_outliners_if_needed()` を実装。
+
+- **ウェイト値保存スキップ（既存 JSON 再利用）モード ＆ ウィンドウ安定化・試験タブ収録**
+  - 対象：`Contents/scripts/siweighteditor_improve/tools/model_edit/core.py`、`Contents/scripts/siweighteditor_improve/tools/model_edit/model_bone_tab.py`、`Contents/scripts/siweighteditor_improve/tools/model_edit_window.py`、`Contents/scripts/siweighteditor_improve/qt.py`、`Contents/scripts/siweighteditor_improve/siweighteditor.py`、`Contents/scripts/siweighteditor_improve/editor/ui_builder.py`、`Contents/scripts/siweighteditor_improve/tools/helper_bone/*`
+  - 内容：
+    - **既存 JSON 再利用モード（`skip_weight_save_chk`）**：`find_disk_json_for_mesh()` と `has_mesh_weights_changed_since_json()` により、ディスク JSON と現ウェイトが一致するメッシュは保存をスキップして既存 JSON を再利用（未保存またはウェイト変更ありの場合は安全のため自動で JSON 保存）。
+    - **ドッキング・`workspaceControl` 安定化**：`embed_widget_in_workspace_control()` を新設し、ドッキング時は Qt 側の二重 `deleteLater()` を抑止して C++ クラッシュを防止、`Dock Enable`（既定 OFF）切替時の再構築手順を安全化。
+    - **補助ボーンタブ（`tools/helper_bone/`）**：肘補助ボーン（`multDoubleLinear` / `multDL` ＋ `unitConversion` および `poseInterpolator` RBF 駆動＋簡易 NURBS コントローラー＋モデル / ボーン修正 Step 2 連携）を収録しつつ、`TAB_VISIBILITY["helper_bone"] = False` として初期状態では一時非表示に設定。
+    - **マルチバージョン検証**：スキップ保存＆アウトライナー修復テスト（6 件）・ウェイト無しボーン＆足めり込み回避テスト（7 件）・補助ボーンテスト（5 件）・全 59 ファイル構文＆禁止語監査を **Maya 2025 / 2026 / 2027** すべてで実行し全 PASS 確認済み。

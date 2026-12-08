@@ -8,6 +8,7 @@ from ... import qt
 from ...qt import *
 from .. import rig_cleanup_helper
 from .. import unweighted_bind_window
+from .. import unweighted_bone_bind
 from .. import weight_mirror_copy_helper
 from .core import _get_skin_cluster
 
@@ -113,7 +114,11 @@ class BindMirrorTabMixin(object):
             ).output()
         )
         self.exec_safe_bind_but.clicked.connect(self.run_safe_bind_selected_joints)
-        bind_btn_row.addWidget(self.exec_safe_bind_but, 2)
+        bind_btn_row.addWidget(self.exec_safe_bind_but, 1)
+        bind_layout.addLayout(bind_btn_row)
+
+        list_bind_row = QHBoxLayout()
+        list_bind_row.setSpacing(6)
 
         self.open_unweighted_bind_but = QPushButton(
             lang.Lang(
@@ -139,8 +144,34 @@ class BindMirrorTabMixin(object):
             dsColor=[152, 134, 198],
         )
         self.open_unweighted_bind_but.clicked.connect(self.open_unweighted_bind_window)
-        bind_btn_row.addWidget(self.open_unweighted_bind_but, 1)
-        bind_layout.addLayout(bind_btn_row)
+        list_bind_row.addWidget(self.open_unweighted_bind_but, 1)
+
+        self.open_unweighted_bone_bind_but = QPushButton(
+            lang.Lang(
+                en="Bind Unweighted Bones (Skirt / Chain)...",
+                ja=u"ウェイト無しボーン一覧バインド...",
+            ).output()
+        )
+        self.open_unweighted_bone_bind_but.setMinimumHeight(28)
+        self.open_unweighted_bone_bind_but.setToolTip(
+            lang.Lang(
+                en="Scan joints without weights (e.g. newly added skirt chains), auto-assign clean opening weights at Frame 0, and configure leg collision nodes.",
+                ja=u"新規追加したスカートボーン等のウェイト無しボーンを調査・一覧表示し、0F で綺麗に開く自動ウェイト割り当てや足めり込み回避ノード設定を行います。",
+            ).output()
+        )
+        qt.change_button_color(
+            self.open_unweighted_bone_bind_but,
+            textColor=[225, 245, 255],
+            bgColor=[48, 72, 92],
+            hiColor=[72, 114, 150],
+            mode="button",
+            hover=True,
+            destroy=True,
+            dsColor=[124, 174, 214],
+        )
+        self.open_unweighted_bone_bind_but.clicked.connect(self.open_unweighted_bone_bind_window)
+        list_bind_row.addWidget(self.open_unweighted_bone_bind_but, 1)
+        bind_layout.addLayout(list_bind_row)
         layout.addWidget(bind_box)
 
         # 高精度スキンウェイト・ミラー（ボーン / メッシュ / 頂点すべて対応）
@@ -382,6 +413,25 @@ class BindMirrorTabMixin(object):
             editor_window=self.editor,
         )
         self.unweighted_bind_window.show()
+
+    def open_unweighted_bone_bind_window(self):
+        """ウェイト値が無いボーン一覧と自動ウェイト割り当て・足めり込み回避設定の専用ウィンドウを開く。"""
+        win = getattr(self, "unweighted_bone_bind_window", None)
+        if win is not None:
+            try:
+                win.refresh_lists(apply_viewport_selection=True)
+                win.show()
+                win.raise_()
+                win.activateWindow()
+                return
+            except Exception:
+                self.unweighted_bone_bind_window = None
+
+        self.unweighted_bone_bind_window = unweighted_bone_bind.window.UnweightedBoneBindWindow(
+            owner_window=self,
+            editor_window=self.editor,
+        )
+        self.unweighted_bone_bind_window.show()
 
     def run_safe_bind_selected_joints(self):
         """選択ジョイント（必要に応じて子階層含む）を既存ウェイトを維持したまま安全にバインドする。"""

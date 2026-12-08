@@ -1228,8 +1228,18 @@ class EditorUIBuilderMixin(object):
         
         
         but_w = 92
-        tip = lang.Lang(en='Change whether dockable to Maya UI',  
-                                ja=u'Maya UIにドッキング可能かどうかを変更する').output()
+        tip = lang.Lang(
+            en=(
+                "Toggle docking to Maya UI (Default: OFF)\n"
+                "ON: Drag the window to dock it into Maya's UI\n"
+                "OFF: Floating window only (prevents unintended docking)"
+            ),
+            ja=(
+                u"Maya UI へのドッキング有効 / 無効を切替（既定: OFF）\n"
+                u"ON：ドラッグして Maya UI へドッキング可能\n"
+                u"OFF：通常ウィンドウ表示（意図しないドッキングを防止）"
+            ),
+        ).output()
         self.docking_but = qt.make_flat_btton(name='Dock Enable', bg=self.hilite, border_col=180, w_max=but_w, w_min=but_w, h_max=but_h, h_min=but_h, 
                                                                 flat=True, hover=True, checkable=True, destroy_flag=True, tip=tip)
         self.docking_but.clicked.connect(self.change_dockable)
@@ -1356,30 +1366,40 @@ class EditorUIBuilderMixin(object):
         # self.red = [150, 60, 60]
         # self.orange = [150,96,32]
     
-    #MayaUIにドッキングかのうかどうかを変更
+    # Maya UI へのドッキング有効 / 無効を切り替える
     def change_dockable(self):
+        self.dockable = bool(self.docking_but.isChecked())
         if MAYA_VER <= 2016:
-            if self.docking_but.isChecked():
-                self.show(dockable=True,
-                                area=None,
-                                floating=True ,
-                                width=self.width(),
-                                height=self.height())
+            if self.dockable:
+                self.show(
+                    dockable=True,
+                    area=None,
+                    floating=True,
+                    width=self.width(),
+                    height=self.height(),
+                )
             else:
                 from .. import siweighteditor
                 siweighteditor.OptionWindow(offset=True)
+            return
+
+        # 新しいドッキング設定を保存し、クリックイベント終了後に安全にウィンドウを再構築する
+        self.save_window_data()
+
+        def _reopen_main():
+            from .. import siweighteditor
+            siweighteditor.Option()
+
+        is_batch = False
+        try:
+            is_batch = bool(cmds.about(batch=True))
+        except Exception:
+            is_batch = False
+
+        if is_batch:
+            _reopen_main()
         else:
-            if self.docking_but.isChecked():
-                self.save_window_data()
-                self.show(dockable=True,
-                        area=None,
-                        floating=False,
-                        width=self.width(),
-                        height=self.height())
-            else:
-                self.save_window_data()
-                from .. import siweighteditor
-                siweighteditor.Option()
+            cmds.evalDeferred(_reopen_main)
 
     #ボタンが左詰めになるように調整
     def set_column_stretch(self, but_list, layout):

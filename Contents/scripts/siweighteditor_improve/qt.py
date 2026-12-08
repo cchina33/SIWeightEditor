@@ -49,6 +49,8 @@ def attach_maya_window_owner(widget):
     """非ドッキングウィンドウが Maya 本体より後ろへ回らないよう OS / Qt レベルでオーナー関係を設定する。"""
     if widget is None:
         return False
+    if getattr(widget, "_is_workspace_docked", False):
+        return False
     maya_win = get_maya_window()
     if maya_win is None or widget is maya_win:
         return False
@@ -130,6 +132,83 @@ class DockWindow(MayaQWidgetDockableMixin, QMainWindow):
     def showEvent(self, event):
         super(DockWindow, self).showEvent(event)
         attach_maya_window_owner(self)
+
+
+def _add_widget_to_maya_parent_ptr(widget, parent_ptr):
+    """対象ウィジェットを Qt.Widget 化し、Maya 公式 MQtUtil.addWidgetToMayaLayout で安全に埋め込む。"""
+    widget._is_workspace_docked = True
+    # workspaceControl 側が破棄を管理するため WA_DeleteOnClose を外し二重解放を防ぐ
+    widget.setAttribute(Qt.WA_DeleteOnClose, False)
+    # QMainWindow の Qt.Window フラグを外さないと独立ウィンドウとして 2 窓に分裂する
+    widget.setWindowFlags(Qt.Widget)
+    widget_ptr = int(shiboken.getCppPointer(widget)[0])
+    OpenMayaUI.MQtUtil.addWidgetToMayaLayout(widget_ptr, int(parent_ptr))
+    QWidget.show(widget)
+
+
+def attach_widget_to_current_workspace_control(widget):
+    """Maya ワークスペース復元（uiScript）実行中の現在の workspaceControl へウィジェットを埋め込む。"""
+    curr_parent = OpenMayaUI.MQtUtil.getCurrentParent()
+    if not curr_parent:
+        return False
+    _add_widget_to_maya_parent_ptr(widget, curr_parent)
+    return True
+
+
+def embed_widget_in_workspace_control(
+    widget,
+    workspace_control_name,
+    label,
+    width=None,
+    height=None,
+    ui_script=None,
+    close_callback=None,
+):
+    """workspaceControl を作成し、MQtUtil.addWidgetToMayaLayout で 1 ウィンドウとして埋め込む。"""
+    try:
+        if cmds.workspaceControl(workspace_control_name, exists=True):
+            cmds.deleteUI(workspace_control_name)
+    except Exception:
+        pass
+
+    init_w = int(width) if width is not None else max(320, int(widget.width()))
+    init_h = int(height) if height is not None else max(240, int(widget.height()))
+
+    cmds.workspaceControl(
+        workspace_control_name,
+        label=label,
+        retain=False,
+        loadImmediately=True,
+        floating=True,
+        initialWidth=init_w,
+        widthProperty="free",
+        initialHeight=init_h,
+        heightProperty="free",
+    )
+
+    parent_ptr = OpenMayaUI.MQtUtil.getCurrentParent()
+    if not parent_ptr:
+        parent_ptr = OpenMayaUI.MQtUtil.findControl(workspace_control_name)
+    if not parent_ptr:
+        raise RuntimeError("Failed to find created workspaceControl: {0}".format(workspace_control_name))
+    _add_widget_to_maya_parent_ptr(widget, parent_ptr)
+
+    if ui_script:
+        try:
+            cmds.workspaceControl(workspace_control_name, edit=True, uiScript=ui_script)
+        except Exception:
+            pass
+    if close_callback:
+        try:
+            cmds.workspaceControl(workspace_control_name, edit=True, closeCommand=close_callback)
+        except Exception:
+            pass
+
+    try:
+        cmds.workspaceControl(workspace_control_name, edit=True, restore=True)
+    except Exception:
+        pass
+    return workspace_control_name
     
 @contextlib.contextmanager
 def undo_chunk(chunk_name=None):

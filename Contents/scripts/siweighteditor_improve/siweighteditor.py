@@ -142,12 +142,16 @@ def _load_saved_dockable_flag():
 
 
 def _close_existing_windows():
-    """既存の SIWeightEditor Improve ウィンドウおよび残存 workspaceControl を 1 回で安全に閉じる。"""
+    """既存の SIWeightEditor Improve ウィンドウおよび残存 workspaceControl を二重破棄なく安全に閉じる。"""
     global WINDOW
     if WINDOW is not None:
         try:
             WINDOW.save_flag = False
-            WINDOW.close()
+            if getattr(WINDOW, "_is_workspace_docked", False):
+                # ドッキング中は Python リソースのみ解放し、C++ 破棄は下の deleteUI へ 1 回だけ委ねる
+                WINDOW.dockCloseEventTriggered()
+            else:
+                WINDOW.close()
         except Exception:
             pass
         WINDOW = None
@@ -169,7 +173,9 @@ class OptionWindow():
         maya_win = qt.get_maya_window()
         WINDOW = WeightEditorImproveWindow(parent=maya_win)
         editor_state.set_window(WINDOW)
-        WINDOW.setWindowFlag(Qt.Window, True)
+        WINDOW._is_workspace_docked = False
+        WINDOW.setAttribute(Qt.WA_DeleteOnClose, True)
+        WINDOW.setWindowFlags(Qt.Window)
 
         if WINDOW.dockable or offset:
             pos_x, pos_y = _clamp_window_position(WINDOW.pw - 8, WINDOW.ph - 31, WINDOW.sw, WINDOW.sh)
@@ -354,9 +360,10 @@ class WeightEditorImproveWindow(
             save_data['sw'] = getattr(self, 'sw', 440)
             save_data['sh'] = getattr(self, 'sh', 700)
         else:
-            if self.isDockable() is True:
+            is_docked = bool(getattr(self, '_is_workspace_docked', False)) or (self.isDockable() is True)
+            if is_docked:
                 dock_dtrl = self.parent()
-                pos = dock_dtrl.mapToGlobal(QPoint(0, 0))
+                pos = dock_dtrl.mapToGlobal(QPoint(0, 0)) if dock_dtrl is not None else self.pos()
             else:
                 pos = self.pos()
             #print('check pos :', pos)
@@ -387,8 +394,18 @@ class WeightEditorImproveWindow(
         save_data['interactive'] = self.interactive_but.isChecked()
         save_data['scriptjob'] = self.scriptjob_but.isChecked()
         save_data['dockable'] = self.docking_but.isChecked()
-        save_data['floating'] = self.isFloating()
-        save_data['area'] = self.dockArea()
+        ws_ctrl = WINDOW_OBJECT_NAME + "WorkspaceControl"
+        try:
+            if getattr(self, '_is_workspace_docked', False) and cmds.workspaceControl(ws_ctrl, exists=True):
+                save_data['floating'] = bool(cmds.workspaceControl(ws_ctrl, query=True, floating=True))
+            else:
+                save_data['floating'] = self.isFloating()
+        except Exception:
+            save_data['floating'] = True
+        try:
+            save_data['area'] = self.dockArea()
+        except Exception:
+            save_data['area'] = None
         save_data['smooth_parcent'] = self.smooth_ratio_box.value()
         save_data['bone_vis'] = self.bone_vis_but.isChecked() if hasattr(self, 'bone_vis_but') else True
         save_data['bone_vis_lines'] = getattr(self, 'bone_vis_lines', True)
@@ -412,7 +429,7 @@ class WeightEditorImproveWindow(
         if parent is None:
             parent = qt.get_maya_window()
         super(WeightEditorImproveWindow, self).__init__(parent)
-        self.setWindowFlag(Qt.Window, True)
+        self._is_workspace_docked = False
         editor_state.load_plugin()#プラグインロード
         self.setAttribute(Qt.WA_DeleteOnClose)
         self.init_save()
@@ -430,6 +447,14 @@ class WeightEditorImproveWindow(
         except Exception:
             pass
         self._init_ui()
+        # すでに独立して開いているモデル＆ボーン修正ウィンドウがあれば自動再紐付けする
+        try:
+            existing_mew = model_edit_window.get_active_model_edit_window()
+            if existing_mew is not None:
+                existing_mew.editor = self
+                self.model_edit_window = existing_mew
+        except Exception:
+            pass
 
     def create_job(self):
         global select_job
@@ -467,14 +492,16 @@ class WeightEditorImproveWindow(
     closed_flag = False
     save_flag = True
     def closeEvent(self, e):
-        #print('window closed :')
+        # 二重クローズ防止（dockCloseEventTriggered と通常 closeEvent の重複発火を保護）
+        if self.closed_flag:
+            return
         debug_log('closeEvent start')
         if hasattr(self, '_reset_slider_drag_state'):
             try:
                 self._reset_slider_drag_state()
             except Exception:
                 pass
-        self.closed_flag=True
+        self.closed_flag = True
         self.remove_job()
         try:
             if hasattr(self, 'sel_model'):
@@ -490,12 +517,14 @@ class WeightEditorImproveWindow(
             except Exception:
                 pass
             self.bone_remap_window = None
-        if getattr(self, 'model_edit_window', None) is not None:
-            try:
-                self.model_edit_window.close()
-            except Exception:
-                pass
-            self.model_edit_window = None
+        # モデル＆ボーン修正ウィンドウは独立ウィンドウのため閉じず、メイン参照のみ切り離す
+        try:
+            mew_win = getattr(self, 'model_edit_window', None) or model_edit_window.get_active_model_edit_window()
+            if mew_win is not None and getattr(mew_win, 'editor', None) is self:
+                mew_win.editor = None
+        except Exception:
+            pass
+        self.model_edit_window = None
         if getattr(self, 'joint_search_dialog', None) is not None:
             try:
                 self.joint_search_dialog.close()
@@ -513,13 +542,15 @@ class WeightEditorImproveWindow(
         if self.save_flag:
             #print('save data :')
             self.save_window_data()
-        self.deleteLater()
+        # ドッキング中は workspaceControl の C++ デストラクタに破棄を任せ、二重解放を防ぐ
+        if not getattr(self, '_is_workspace_docked', False):
+            self.deleteLater()
         debug_log('closeEvent end')
         
     def dockCloseEventTriggered(self):
-        #print('dock_close_event :')
         debug_log('dockCloseEventTriggered')
-        self.closeEvent(None)
+        if not self.closed_flag:
+            self.closeEvent(None)
         
     #メモリ解放しっかり
     #ちゃんと消さないと莫大なUIデータがメモリに残り続けるので注意
@@ -726,6 +757,8 @@ def get_ui(name, weight_type):
     for widget in list(QApplication.topLevelWidgets() or []):
         try:
             if widget.__class__.__name__ == weight_type or widget.objectName() == name:
+                if getattr(widget, "_is_workspace_docked", False):
+                    continue
                 widget.save_flag = False
                 widget.close()
         except Exception:
@@ -763,37 +796,48 @@ def Option(x=None, y=None):
     editor_state.set_window(WINDOW)
 
     if save_data:
-        width = save_data.get("sw")
-        height = save_data.get("sh")
+        width = int(save_data.get("sw") or 440)
+        height = int(save_data.get("sh") or 700)
     else:
-        width = None
-        height = None
+        width = 440
+        height = 700
 
-    ui_script = "import siweighteditor_improve.siweighteditor;siweighteditor_improve.siweighteditor.restoration_workspacecontrol()"
-    opts = {
-        "scriptjob": save_data.get("scriptjob", True),
-        "dockable": save_data.get("dockable", True),
-        "floating": True,
-        "area": None,
-        "allowedArea": None,
-        "x": None,
-        "y": None,
-        "widthSizingProperty": width,
-        "heightSizingProperty": height,
-        "initWidthAsMinimum": None,
-        "retain": False,
-        "plugins": None,
-        "controls": None,
-        "uiScript": ui_script,
-        "closeCallback": None,
-    }
-    WINDOW.setDockableParameters(**opts)
+    ws_ctrl = WINDOW_OBJECT_NAME + "WorkspaceControl"
+    ui_script = (
+        "import siweighteditor_improve.siweighteditor;"
+        "siweighteditor_improve.siweighteditor.restoration_workspacecontrol()"
+    )
+    close_cb = (
+        "import siweighteditor_improve.siweighteditor;"
+        "siweighteditor_improve.siweighteditor._on_workspace_control_closed()"
+    )
     WINDOW.init_flag = False
-    WINDOW.resizeEvent(WINDOW)
     try:
-        WINDOW.raise_()
+        WINDOW.re_arrangement_but(win_x=width, grid_v=0, but_list=WINDOW.but_list, loop=0, layout=WINDOW.unique_layout)
+        WINDOW.re_arrangement_but(win_x=width, grid_v=0, but_list=WINDOW.but_list3, loop=0, layout=WINDOW.unique_layout3)
+        WINDOW.re_arrangement_but(win_x=width, grid_v=0, but_list=WINDOW.but_list2, loop=0, layout=WINDOW.unique_layout2)
     except Exception:
         pass
+    # workspaceControl 内へ Qt.Widget として直接埋め込み、1 つのドッキング可能ウィンドウとして表示する
+    qt.embed_widget_in_workspace_control(
+        WINDOW,
+        workspace_control_name=ws_ctrl,
+        label=WINDOW.windowTitle(),
+        width=width,
+        height=height,
+        ui_script=ui_script,
+        close_callback=close_cb,
+    )
+
+
+def _on_workspace_control_closed():
+    """workspaceControl が閉じられた際にメインウィンドウのリソースを安全に解放する。"""
+    win = _get_live_window()
+    if win is not None:
+        try:
+            win.dockCloseEventTriggered()
+        except Exception:
+            pass
 
 
 def restoration_workspacecontrol():
@@ -801,14 +845,15 @@ def restoration_workspacecontrol():
     global WINDOW
     WINDOW = make_ui()
     editor_state.set_window(WINDOW)
-    restoredControl = omui.MQtUtil.getCurrentParent()
-    mixinPtr = omui.MQtUtil.findControl(WINDOW.objectName())
-    if PYTHON_VER >= 3:
-        omui.MQtUtil.addWidgetToMayaLayout(int(mixinPtr), int(restoredControl))
-    else:
-        omui.MQtUtil.addWidgetToMayaLayout(long(mixinPtr), long(restoredControl))
+    qt.attach_widget_to_current_workspace_control(WINDOW)
     WINDOW.init_flag = False
-    WINDOW.resizeEvent(WINDOW)
+    try:
+        win_w = max(320, int(WINDOW.width()))
+        WINDOW.re_arrangement_but(win_x=win_w, grid_v=0, but_list=WINDOW.but_list, loop=0, layout=WINDOW.unique_layout)
+        WINDOW.re_arrangement_but(win_x=win_w, grid_v=0, but_list=WINDOW.but_list3, loop=0, layout=WINDOW.unique_layout3)
+        WINDOW.re_arrangement_but(win_x=win_w, grid_v=0, but_list=WINDOW.but_list2, loop=0, layout=WINDOW.unique_layout2)
+    except Exception:
+        pass
 
 
 if __name__ == "__main__":

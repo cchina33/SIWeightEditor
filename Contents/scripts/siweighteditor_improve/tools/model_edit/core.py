@@ -104,6 +104,55 @@ def clear_memory_records():
     _get_memory_store().clear()
 
 
+def _get_reused_json_store():
+    """既存ディスク JSON を書き換えずに修正中として扱う軽量状態辞書を返す。"""
+    store = getattr(sys, "_siwe_model_edit_reused_json_editing", None)
+    if not isinstance(store, dict):
+        store = {}
+        setattr(sys, "_siwe_model_edit_reused_json_editing", store)
+    return store
+
+
+def mark_reused_json_editing(json_path, mesh_long=None, saved_frame=None, edit_frame=None):
+    """既存ディスク JSON を書き換えずに修正中（再利用）として登録する。"""
+    key = normalize_record_key(json_path)
+    if not key:
+        return None
+    short_name = str(mesh_long or "").split("|")[-1] if mesh_long else ""
+    info = {
+        "path": json_path,
+        "mesh_long": mesh_long or "",
+        "mesh_short": short_name,
+        "saved_frame": saved_frame,
+        "edit_frame": edit_frame,
+    }
+    _get_reused_json_store()[key] = info
+    return info
+
+
+def unmark_reused_json_editing(json_path):
+    """既存ディスク JSON の修正中（再利用）登録を解除する。"""
+    key = normalize_record_key(json_path)
+    store = _get_reused_json_store()
+    if key in store:
+        del store[key]
+        return True
+    return False
+
+
+def get_reused_json_editing_info(json_path):
+    """指定 JSON パスが再利用で修正中であればその付帯情報辞書を返す（未登録なら None）。"""
+    key = normalize_record_key(json_path)
+    if not key:
+        return None
+    return _get_reused_json_store().get(key)
+
+
+def clear_reused_json_editing():
+    """すべての再利用修正中マークをクリアする。"""
+    _get_reused_json_store().clear()
+
+
 def record_exists(rec_path):
     """メモリレコードまたはディスク JSON ファイルが存在するか返す。"""
     if not rec_path:
@@ -414,6 +463,8 @@ def load_model_edit_prefs():
         "symmetry_space": "world",
         "symmetry_axis": "x",
         "memory_only": False,
+        "skip_weight_save": False,
+        "dockable": False,
     }
     prefs_path = _get_model_edit_prefs_path()
     if not os.path.exists(prefs_path):
@@ -434,13 +485,15 @@ def load_model_edit_prefs():
             "symmetry_space": space,
             "symmetry_axis": axis,
             "memory_only": bool(data.get("memory_only", False)),
+            "skip_weight_save": bool(data.get("skip_weight_save", False)),
+            "dockable": bool(data.get("dockable", False)),
         }
     except Exception:
         return defaults
 
 
 def save_model_edit_prefs(prefs):
-    """モデル修正 UI 設定（シンメトリ設定・メモリ保持設定など）を JSON へ保存する。"""
+    """モデル修正 UI 設定（シンメトリ・メモリ保持・ウェイト保存スキップ・ドッキング設定など）を JSON へ保存する。"""
     data = load_model_edit_prefs()
     if isinstance(prefs, dict):
         if "symmetry_enabled" in prefs:
@@ -455,6 +508,10 @@ def save_model_edit_prefs(prefs):
                 data["symmetry_axis"] = ax
         if "memory_only" in prefs:
             data["memory_only"] = bool(prefs["memory_only"])
+        if "skip_weight_save" in prefs:
+            data["skip_weight_save"] = bool(prefs["skip_weight_save"])
+        if "dockable" in prefs:
+            data["dockable"] = bool(prefs["dockable"])
     try:
         with open(_get_model_edit_prefs_path(), "w") as fp:
             json.dump(data, fp)
@@ -1104,6 +1161,18 @@ def finish_modeling_and_restore(
     resolved_infs, missing_infs = _resolve_existing_influences(saved_infs)
     if not resolved_infs:
         raise RuntimeError("None of the recorded influences exist in the scene.")
+
+    # モデル / ボーン修正中に新規配置された補助ボーンがあれば同一スケルトンとしてウェイト 0 で同時バインドする
+    try:
+        from ..helper_bone import elbow_rig as _helper_elbow_rig
+        extra_helpers = _helper_elbow_rig.find_helper_joints_for_skeleton(resolved_infs)
+        existing_long_set = set((cmds.ls(x, long=True) or [x])[0] for x in resolved_infs if cmds.objExists(x))
+        for hj in extra_helpers:
+            if hj not in existing_long_set:
+                resolved_infs.append(hj)
+                existing_long_set.add(hj)
+    except Exception:
+        pass
 
     # ボーン位置変更後に古い孤立 bindPose が残っていると不整合になるため整理する
     cleaned_poses = 0
