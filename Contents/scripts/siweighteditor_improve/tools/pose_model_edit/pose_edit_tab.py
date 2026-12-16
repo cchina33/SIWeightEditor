@@ -18,10 +18,21 @@ class PoseEditTabMixin(object):
     """ポーズモデル修正タブの UI 構築とイベント処理を提供する Mixin。"""
 
     def _build_pose_edit_tab(self):
-        tab = QWidget(self)
+        outer = QWidget(self)
+        outer_layout = QVBoxLayout(outer)
+        outer_layout.setContentsMargins(0, 0, 0, 0)
+        outer_layout.setSpacing(0)
+
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+
+        tab = QWidget(scroll)
         layout = QVBoxLayout(tab)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(8)
+        scroll.setWidget(tab)
+        outer_layout.addWidget(scroll)
 
         guide_label = QLabel(
             lang.Lang(
@@ -353,7 +364,7 @@ class PoseEditTabMixin(object):
 
         self._update_pose_current_frame_label()
         self._update_pose_memory_only_checkbox_state()
-        return tab
+        return outer
 
     def _update_pose_current_frame_label(self):
         """現在のタイムラインフレームをラベルへ表示する。"""
@@ -604,20 +615,32 @@ class PoseEditTabMixin(object):
         for rec in recs:
             rec_path = rec.get("path", "")
             rec_id = rec.get("record_id", "")
+            removed_here = False
             if pose_storage.is_pose_memory_path(rec_path):
                 if pose_storage.delete_pose_memory_record(rec_path):
-                    deleted += 1
+                    removed_here = True
             elif rec_path and os.path.isfile(rec_path):
                 try:
                     os.remove(rec_path)
-                    deleted += 1
+                    removed_here = True
                 except Exception:
                     pass
+            # 自動退避で同一 record_id のディスク JSON または RAM データが両方ある場合も合わせて整理する
             if rec_id:
+                pose_storage.delete_pose_memory_record(pose_storage.make_pose_memory_key(rec_id))
+                for disk_p in pose_storage.find_pose_disk_json_by_record_id(rec_id):
+                    try:
+                        if os.path.isfile(disk_p):
+                            os.remove(disk_p)
+                            removed_here = True
+                    except Exception:
+                        pass
                 pose_storage.remove_backup_mesh_for_record(rec_id)
                 mesh_long, _, _ = pose_storage.resolve_target_mesh_for_pose_record(rec)
                 if mesh_long:
                     pose_storage.remove_record_id_from_mesh(mesh_long)
+            if removed_here:
+                deleted += 1
 
         self.reload_pose_record_list()
         self._set_status(

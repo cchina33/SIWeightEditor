@@ -29,7 +29,6 @@ from . import smooth_setting_editor
 from .viewport import bone_visualizer
 from .viewport import joint_display_helper
 from .tools import rig_cleanup_helper
-from .tools import reference_joint_helper
 from .tools import bone_picker_window
 from .tools import bone_remap_window
 from .tools import model_edit_window
@@ -40,7 +39,6 @@ reload(prof)
 reload(bone_visualizer)
 reload(joint_display_helper)
 reload(rig_cleanup_helper)
-reload(reference_joint_helper)
 reload(bone_picker_window)
 reload(bone_remap_window)
 reload(model_edit_window)

@@ -8,9 +8,9 @@ from maya import cmds
 from ... import lang
 from ... import qt
 from ...qt import *
-from .. import reference_joint_helper
+from . import reference_joint_helper
 from .. import rig_cleanup_helper
-from .core import (
+from ..model_edit.core import (
     _active_storage_dir as _get_storage_dir,
     _get_skin_cluster,
     _resolve_cached_joints,

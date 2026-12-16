@@ -138,16 +138,53 @@ def load_pose_payload(rec_path):
         return json.load(fp)
 
 
+def find_pose_disk_json_by_record_id(record_id, storage_dir=None):
+    """指定 record_id を持つポーズ修正ディスク JSON パス一覧を返す。"""
+    if not record_id:
+        return []
+    matches = []
+    for full_p in list_pose_disk_json_paths(storage_dir=storage_dir):
+        try:
+            with open(full_p, "r") as fp:
+                data = json.load(fp)
+            if isinstance(data, dict) and str(data.get("record_id", "")) == str(record_id):
+                matches.append(full_p)
+        except Exception:
+            continue
+    return matches
+
+
 def save_pose_payload(rec_path, payload):
-    """メモリレコードまたはディスク JSON へペイロード辞書を保存する。"""
+    """メモリレコードまたはディスク JSON へペイロード辞書を保存する。
+
+    シーン保存時の自動退避で同一 record_id がディスクと RAM の両方に存在する場合も、
+    状態（restored 等）が食い違わないよう双方を同期更新する。
+    """
+    rec_id = payload.get("record_id") if isinstance(payload, dict) else None
     if is_pose_memory_path(rec_path):
         set_pose_memory_payload(rec_path, payload)
+        if rec_id:
+            for disk_p in find_pose_disk_json_by_record_id(rec_id):
+                try:
+                    disk_copy = dict(payload)
+                    disk_copy["storage"] = "disk"
+                    with open(disk_p, "w") as fp:
+                        json.dump(disk_copy, fp)
+                except Exception:
+                    pass
         return rec_path
     storage_dir = os.path.dirname(rec_path)
     if storage_dir and not os.path.exists(storage_dir):
         os.makedirs(storage_dir)
     with open(rec_path, "w") as fp:
         json.dump(payload, fp)
+    if rec_id:
+        mem_key = make_pose_memory_key(rec_id)
+        store = _get_pose_memory_store()
+        if mem_key in store:
+            mem_copy = dict(payload)
+            mem_copy["storage"] = "memory"
+            store[mem_key] = mem_copy
     return rec_path
 
 
@@ -551,14 +588,26 @@ def sync_pose_record_with_scene(rec):
 def list_all_pose_records(storage_dir=None):
     """ディスク JSON とメモリ保持レコードを統合し、実シーン照合済みのサマリー一覧を返す。"""
     records = []
+    mem_records = get_pose_memory_records()
+    mem_record_ids = set()
+    for _mk, m_data in mem_records.items():
+        if isinstance(m_data, dict) and ("pose_points" in m_data):
+            rid = m_data.get("record_id", "")
+            if rid:
+                mem_record_ids.add(str(rid))
+
     for full_p in list_pose_disk_json_paths(storage_dir=storage_dir):
         try:
             with open(full_p, "r") as fp:
                 data = json.load(fp)
+            rec_id = data.get("record_id", "")
+            # シーン保存（kBeforeSave）で退避された同一 record_id が RAM 上で稼働中なら重複表示を防ぐ
+            if rec_id and str(rec_id) in mem_record_ids:
+                continue
             rec = {
                 "path": full_p,
                 "is_memory": False,
-                "record_id": data.get("record_id", ""),
+                "record_id": rec_id,
                 "mesh_short": data.get("mesh_short", os.path.basename(full_p)),
                 "mesh_long": data.get("mesh_long", ""),
                 "status": data.get("status", "editing"),
@@ -573,7 +622,7 @@ def list_all_pose_records(storage_dir=None):
         except Exception:
             continue
 
-    for mem_key, data in get_pose_memory_records().items():
+    for mem_key, data in mem_records.items():
         if not isinstance(data, dict) or ("pose_points" not in data):
             continue
         rec = {

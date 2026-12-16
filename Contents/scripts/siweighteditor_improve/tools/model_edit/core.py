@@ -24,6 +24,7 @@ DATA_DIR_NAME = "siweighteditor_improve_model_edit"
 LAST_JOINT_CACHE_FILENAME = "_last_joint_cache.json"
 MODEL_EDIT_PREFS_FILENAME = "_model_edit_prefs.json"
 OLD_JSON_DIR_NAME = "_old"
+BACKUP_DIR_NAME = "_backups"
 COMBINE_SUFFIX = "_Combine"
 MEMORY_RECORD_PREFIX = "memory://"
 
@@ -465,6 +466,7 @@ def load_model_edit_prefs():
         "memory_only": False,
         "skip_weight_save": False,
         "dockable": False,
+        "tab_visibility": {},
     }
     prefs_path = _get_model_edit_prefs_path()
     if not os.path.exists(prefs_path):
@@ -480,6 +482,11 @@ def load_model_edit_prefs():
         axis = str(data.get("symmetry_axis", "x")).lower()
         if axis not in ("x", "y", "z"):
             axis = "x"
+        raw_tab_vis = data.get("tab_visibility")
+        tab_vis = {}
+        if isinstance(raw_tab_vis, dict):
+            for tab_k, tab_v in raw_tab_vis.items():
+                tab_vis[str(tab_k)] = bool(tab_v)
         return {
             "symmetry_enabled": bool(data.get("symmetry_enabled", False)),
             "symmetry_space": space,
@@ -487,13 +494,14 @@ def load_model_edit_prefs():
             "memory_only": bool(data.get("memory_only", False)),
             "skip_weight_save": bool(data.get("skip_weight_save", False)),
             "dockable": bool(data.get("dockable", False)),
+            "tab_visibility": tab_vis,
         }
     except Exception:
         return defaults
 
 
 def save_model_edit_prefs(prefs):
-    """モデル修正 UI 設定（シンメトリ・メモリ保持・ウェイト保存スキップ・ドッキング設定など）を JSON へ保存する。"""
+    """モデル修正 UI 設定（シンメトリ・メモリ保持・ウェイト保存スキップ・ドッキング・タブ表示設定など）を JSON へ保存する。"""
     data = load_model_edit_prefs()
     if isinstance(prefs, dict):
         if "symmetry_enabled" in prefs:
@@ -512,6 +520,11 @@ def save_model_edit_prefs(prefs):
             data["skip_weight_save"] = bool(prefs["skip_weight_save"])
         if "dockable" in prefs:
             data["dockable"] = bool(prefs["dockable"])
+        if "tab_visibility" in prefs and isinstance(prefs["tab_visibility"], dict):
+            cleaned_tv = {}
+            for tab_k, tab_v in prefs["tab_visibility"].items():
+                cleaned_tv[str(tab_k)] = bool(tab_v)
+            data["tab_visibility"] = cleaned_tv
     try:
         with open(_get_model_edit_prefs_path(), "w") as fp:
             json.dump(data, fp)
@@ -1125,6 +1138,93 @@ def _compute_restored_weights_by_surface(
         cmds.undoInfo(stateWithoutFlush=prev_undo)
 
 
+def _should_use_index_mode_for_auto(new_points, payload):
+    """Auto 復元時にインデックス方式を維持して安全か判定し、(採用可否, 理由) を返す。
+
+    ミラーや分離・再結合により頂点数が元と同じまま頂点番号順だけ入れ替わった場合、
+    そのままインデックス復元すると左右や別部位のウェイトが誤割り当てされるため、
+    座標対応ズレを検知してサーフェス重心補間へ自動フォールバックする。
+    """
+    orig_points = payload.get("points") or []
+    n = len(new_points)
+    if n == 0 or len(orig_points) != n:
+        return False, "vertex_count_changed"
+
+    # 元メッシュのバウンディングボックスと対角長を算出する
+    min_x = max_x = float(orig_points[0][0])
+    min_y = max_y = float(orig_points[0][1])
+    min_z = max_z = float(orig_points[0][2])
+    for op in orig_points:
+        ox, oy, oz = float(op[0]), float(op[1]), float(op[2])
+        if ox < min_x:
+            min_x = ox
+        elif ox > max_x:
+            max_x = ox
+        if oy < min_y:
+            min_y = oy
+        elif oy > max_y:
+            max_y = oy
+        if oz < min_z:
+            min_z = oz
+        elif oz > max_z:
+            max_z = oz
+
+    x_span = max_x - min_x
+    y_span = max_y - min_y
+    z_span = max_z - min_z
+    diag = math.sqrt(x_span * x_span + y_span * y_span + z_span * z_span)
+
+    # 左右ミラー等で X 符号が反転している頂点が一定以上あれば即サーフェス補間へ切り替える
+    x_tol = max(0.5, x_span * 0.02)
+    x_flipped = 0
+    move_thresh = max(1.0, diag * 0.08)
+    large_moved = []
+
+    for vid in range(n):
+        op = orig_points[vid]
+        np = new_points[vid]
+        ox, oy, oz = float(op[0]), float(op[1]), float(op[2])
+        nx, ny, nz = float(np.x), float(np.y), float(np.z)
+        if abs(ox) > x_tol and abs(nx) > x_tol and (ox * nx < 0.0):
+            x_flipped += 1
+        dx = nx - ox
+        dy = ny - oy
+        dz = nz - oz
+        dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if dist > move_thresh:
+            large_moved.append((vid, dist, nx, ny, nz))
+
+    if x_flipped >= max(3, int(n * 0.02)):
+        return False, "mirror_or_x_flip"
+
+    # 同側内での頂点番号シャッフル（分離再結合や片側ミラー等）を検知する
+    if len(large_moved) >= max(6, int(n * 0.15)):
+        sample_count = min(64, len(large_moved))
+        step = max(1, len(large_moved) // sample_count)
+        samples = large_moved[::step][:sample_count]
+
+        # 大きく移動した頂点が元メッシュ上の別頂点とほぼ重なっていれば番号入れ替えと判定する
+        reordered_hits = 0
+        for _vid, dist_idx, nx, ny, nz in samples:
+            min_d_sq = None
+            for op in orig_points:
+                ddx = nx - float(op[0])
+                ddy = ny - float(op[1])
+                ddz = nz - float(op[2])
+                d_sq = ddx * ddx + ddy * ddy + ddz * ddz
+                if min_d_sq is None or d_sq < min_d_sq:
+                    min_d_sq = d_sq
+                    if min_d_sq < 1e-6:
+                        break
+            if min_d_sq is not None and math.sqrt(min_d_sq) < dist_idx * 0.35:
+                reordered_hits += 1
+
+        if reordered_hits >= max(3, int(len(samples) * 0.5)):
+            return False, "vertex_order_changed"
+
+    return True, "index_matched"
+
+
 def finish_modeling_and_restore(
     mesh_long,
     payload,
@@ -1273,10 +1373,19 @@ def finish_modeling_and_restore(
                 old_to_new_inf_map[old_idx] = new_inf_by_short[short_n]
 
     orig_vtx_count = int(payload.get("vertex_count", 0))
-    use_index_mode = (
-        (restore_mode == "index" and new_vtx_count == orig_vtx_count)
-        or (restore_mode == "auto" and new_vtx_count == orig_vtx_count)
-    )
+    preloaded_new_points = None
+    auto_fallback_reason = None
+    if restore_mode == "index" and new_vtx_count == orig_vtx_count:
+        use_index_mode = True
+    elif restore_mode == "auto" and new_vtx_count == orig_vtx_count:
+        shape_dag = _get_visible_mesh_dag(mesh_long)
+        new_mesh_fn = om2.MFnMesh(shape_dag)
+        preloaded_new_points = new_mesh_fn.getPoints(om2.MSpace.kWorld)
+        use_index_mode, check_reason = _should_use_index_mode_for_auto(preloaded_new_points, payload)
+        if not use_index_mode:
+            auto_fallback_reason = check_reason
+    else:
+        use_index_mode = False
 
     changed_vids = []
     if use_index_mode:
@@ -1294,9 +1403,12 @@ def finish_modeling_and_restore(
     else:
         used_method = "surface"
         _notify(0.42, "restore_surface")
-        shape_dag = _get_visible_mesh_dag(mesh_long)
-        new_mesh_fn = om2.MFnMesh(shape_dag)
-        new_points = new_mesh_fn.getPoints(om2.MSpace.kWorld)
+        if preloaded_new_points is not None:
+            new_points = preloaded_new_points
+        else:
+            shape_dag = _get_visible_mesh_dag(mesh_long)
+            new_mesh_fn = om2.MFnMesh(shape_dag)
+            new_points = new_mesh_fn.getPoints(om2.MSpace.kWorld)
         surf_cb = (lambda r: _notify(0.42 + 0.42 * r, "restore_surface")) if progress_callback is not None else None
         restored_per_vtx, changed_vids = _compute_restored_weights_by_surface(
             new_points,
@@ -1364,6 +1476,7 @@ def finish_modeling_and_restore(
         "orig_vtx_count": orig_vtx_count,
         "new_vtx_count": new_vtx_count,
         "method": used_method,
+        "auto_fallback_reason": auto_fallback_reason,
         "changed_count": len(changed_vids),
         "missing_infs": missing_infs,
         "moved_joints": moved_joints,
@@ -1809,6 +1922,119 @@ def archive_json_files_to_old(json_paths, storage_dir=None):
         shutil.move(src_path, dst_path)
         moved.append((src_path, dst_path))
     return moved
+
+
+def backup_json_files_to_timestamp_dir(json_paths=None, storage_dir=None, timestamp_str=None):
+    """ウェイト JSON ファイルを _backups/<現在日時> フォルダへコピー保存する。"""
+    target_dir = storage_dir if storage_dir is not None else _active_storage_dir()
+    if json_paths is None:
+        src_list = list_disk_json_backup_paths(target_dir)
+    else:
+        src_list = [p for p in json_paths if p and os.path.isfile(p)]
+
+    # 重複パスを除外して存在ファイルのみ対象にする
+    unique_srcs = []
+    seen = set()
+    for p in src_list:
+        norm_p = os.path.normcase(os.path.abspath(p))
+        if norm_p in seen:
+            continue
+        seen.add(norm_p)
+        unique_srcs.append(p)
+
+    if not unique_srcs:
+        return {"backup_dir": None, "copied": []}
+
+    backups_root = os.path.join(target_dir, BACKUP_DIR_NAME)
+    if not os.path.exists(backups_root):
+        os.makedirs(backups_root)
+
+    stamp = (timestamp_str or dt.datetime.now().strftime("%Y%m%d_%H%M%S")).strip()
+    dest_dir = os.path.join(backups_root, stamp)
+    seq = 1
+    while os.path.exists(dest_dir):
+        dest_dir = os.path.join(backups_root, "{0}_{1}".format(stamp, seq))
+        seq += 1
+    os.makedirs(dest_dir)
+
+    copied = []
+    for src_path in unique_srcs:
+        dst_path = os.path.join(dest_dir, os.path.basename(src_path))
+        shutil.copy2(src_path, dst_path)
+        copied.append((src_path, dst_path))
+
+    return {"backup_dir": dest_dir, "copied": copied}
+
+
+def reset_restored_records_to_editing(storage_dir=None):
+    """復元済み (restored) 状態のレコードを修正中 (editing) へ戻す（シーン開き直し時の再作業向け）。"""
+    updated = 0
+    for json_path in list_disk_json_backup_paths(storage_dir=storage_dir):
+        try:
+            with open(json_path, "r") as fp:
+                data = json.load(fp)
+            if not isinstance(data, dict):
+                continue
+            if data.get("status") != "editing":
+                data["status"] = "editing"
+                with open(json_path, "w") as fp:
+                    json.dump(data, fp)
+                updated += 1
+        except Exception:
+            continue
+
+    mem_store = _get_memory_store()
+    for mem_key, data in list(mem_store.items()):
+        if not isinstance(data, dict):
+            continue
+        if data.get("status") != "editing":
+            data["status"] = "editing"
+            updated += 1
+    return updated
+
+
+def _get_scene_callback_id_store():
+    """登録済みの MSceneMessage コールバック ID 一覧をリロード耐性のある sys 属性で保持する。"""
+    ids = getattr(sys, "_siwe_model_edit_scene_cb_ids", None)
+    if not isinstance(ids, list):
+        ids = []
+        setattr(sys, "_siwe_model_edit_scene_cb_ids", ids)
+    return ids
+
+
+def unregister_model_edit_scene_callbacks():
+    """登録済みのモデル修正用シーン監視コールバックを安全にすべて解除する。"""
+    ids = _get_scene_callback_id_store()
+    for cb_id in list(ids):
+        try:
+            om2.MMessage.removeCallback(cb_id)
+        except Exception:
+            pass
+    ids[:] = []
+
+
+def register_model_edit_scene_callbacks(on_scene_opened=None):
+    """シーン開き直し（kAfterOpen）時に復元済みレコードを修正中へ戻すコールバックを登録する。"""
+    unregister_model_edit_scene_callbacks()
+
+    def _on_after_scene_open(*_args):
+        updated = 0
+        try:
+            updated = reset_restored_records_to_editing()
+        except Exception as exc:
+            print("ModelEdit kAfterOpen reset warning:", exc)
+        if callable(on_scene_opened):
+            try:
+                on_scene_opened(updated)
+            except Exception:
+                pass
+
+    try:
+        cb_id = om2.MSceneMessage.addCallback(om2.MSceneMessage.kAfterOpen, _on_after_scene_open)
+        _get_scene_callback_id_store().append(cb_id)
+        return cb_id
+    except Exception:
+        return None
 
 
 def combine_editing_meshes_and_json(

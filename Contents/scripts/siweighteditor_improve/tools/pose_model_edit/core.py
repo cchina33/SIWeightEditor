@@ -318,6 +318,67 @@ def ensure_invert_shape_loaded():
     return hasattr(cmds, "invertShape")
 
 
+def _create_skin_cluster_for_restore(resolved_infs, mesh_long, skin_params):
+    """ウェイト上書き復元用のスキンクラスタを軽量かつ安全に生成し、元の設定属性を反映して返す。
+
+    Heat Map (bindMethod=2) や Geodesic Voxel (bindMethod=3) を生成時に直接指定すると、
+    直後に全頂点ウェイトを上書きするにもかかわらずオフスクリーン OpenGL バッファ生成や
+    重いボクセル計算が走りエラーやフリーズの原因となるため、生成時は bindMethod=0 を用いる。
+    """
+    params = skin_params or {}
+    skinning_method = int(params.get("skinningMethod", 0))
+    if skinning_method not in (0, 1, 2):
+        skinning_method = 0
+    bind_method = int(params.get("bindMethod", 0))
+    if bind_method not in (0, 1, 2, 3):
+        bind_method = 0
+    maintain_max = bool(params.get("maintainMaxInfluences", False))
+    max_infs = max(1, int(params.get("maxInfluences", 4)))
+    dropoff_rate = max(0.1, min(10.0, float(params.get("dropoffRate", 4.0))))
+    normalize_weights = int(params.get("normalizeWeights", 1))
+    if normalize_weights not in (0, 1, 2):
+        normalize_weights = 1
+
+    try:
+        skin_clusters = cmds.skinCluster(
+            resolved_infs,
+            mesh_long,
+            toSelectedBones=True,
+            bindMethod=0,
+            obeyMaxInfluences=maintain_max,
+            maximumInfluences=max_infs,
+            dropoffRate=dropoff_rate,
+            skinMethod=skinning_method,
+            normalizeWeights=normalize_weights,
+        )
+    except Exception:
+        skin_clusters = cmds.skinCluster(
+            resolved_infs,
+            mesh_long,
+            toSelectedBones=True,
+            bindMethod=0,
+            normalizeWeights=1,
+        )
+
+    if not skin_clusters or not cmds.objExists(skin_clusters[0]):
+        raise RuntimeError("Failed to create skinCluster on: {0}".format(mesh_long))
+
+    sc = skin_clusters[0]
+    for attr_name, attr_val in (
+        ("skinningMethod", skinning_method),
+        ("bindMethod", bind_method),
+        ("maintainMaxInfluences", maintain_max),
+        ("maxInfluences", max_infs),
+        ("dropoffRate", dropoff_rate),
+        ("normalizeWeights", normalize_weights),
+    ):
+        try:
+            cmds.setAttr(sc + "." + attr_name, attr_val)
+        except Exception:
+            pass
+    return sc
+
+
 def _try_invert_shape_for_pattern_a(
     mesh_long,
     payload,
@@ -354,17 +415,7 @@ def _try_invert_shape_for_pattern_a(
             pass
 
         skin_params = payload.get("skin_params") or {}
-        sc = cmds.skinCluster(
-            resolved_infs,
-            temp_base,
-            toSelectedBones=True,
-            bindMethod=int(skin_params.get("bindMethod", 0)),
-            skinMethod=int(skin_params.get("skinningMethod", 0)),
-            obeyMaxInfluences=bool(skin_params.get("maintainMaxInfluences", False)),
-            maximumInfluences=max(1, int(skin_params.get("maxInfluences", 4))),
-            dropoffRate=max(0.1, min(10.0, float(skin_params.get("dropoffRate", 4.0)))),
-            normalizeWeights=int(skin_params.get("normalizeWeights", 1)),
-        )[0]
+        sc = _create_skin_cluster_for_restore(resolved_infs, temp_base, skin_params)
 
         _write_skin_weights_and_blend_om2(temp_base, sc, payload, payload.get("weights") or [], payload.get("blend_weights"))
 
@@ -1032,55 +1083,12 @@ def finish_pose_edit_and_restore(
 
     # 0F（Aポーズ）で再バインドする
     _notify(0.80, "rebind")
-    dropoff_rate = max(0.1, min(10.0, float(skin_params.get("dropoffRate", 4.0))))
-    bind_method = int(skin_params.get("bindMethod", 0))
-    if bind_method not in (0, 1, 2, 3):
-        bind_method = 0
-    normalize_weights = int(skin_params.get("normalizeWeights", 1))
-    if normalize_weights not in (0, 1, 2):
-        normalize_weights = 1
-    safe_skin_method = skinning_method if skinning_method in (0, 1, 2) else 0
-
     need_reparent = model_edit_core._has_reparentable_children(mesh_long)
     dummy = common.TemporaryReparent().main(mode="create") if need_reparent else None
     try:
         if need_reparent and dummy is not None:
             common.TemporaryReparent().main(mesh_long, dummyParent=dummy, mode="cut")
-        try:
-            skin_clusters = cmds.skinCluster(
-                resolved_infs,
-                mesh_long,
-                toSelectedBones=True,
-                bindMethod=bind_method,
-                obeyMaxInfluences=maintain_max,
-                maximumInfluences=max_infs,
-                dropoffRate=dropoff_rate,
-                skinMethod=safe_skin_method,
-                normalizeWeights=normalize_weights,
-            )
-        except Exception:
-            skin_clusters = cmds.skinCluster(
-                resolved_infs,
-                mesh_long,
-                toSelectedBones=True,
-                bindMethod=0,
-                normalizeWeights=1,
-            )
-            if skin_clusters:
-                for attr_name, attr_val in (
-                    ("skinningMethod", safe_skin_method),
-                    ("maintainMaxInfluences", maintain_max),
-                    ("maxInfluences", max_infs),
-                    ("dropoffRate", dropoff_rate),
-                    ("normalizeWeights", normalize_weights),
-                ):
-                    try:
-                        cmds.setAttr(skin_clusters[0] + "." + attr_name, attr_val)
-                    except Exception:
-                        pass
-        if not skin_clusters or not cmds.objExists(skin_clusters[0]):
-            raise RuntimeError("Failed to create skinCluster on: {0}".format(mesh_long))
-        skin_cluster = skin_clusters[0]
+        skin_cluster = _create_skin_cluster_for_restore(resolved_infs, mesh_long, skin_params)
     finally:
         if need_reparent and dummy is not None:
             try:
@@ -1250,17 +1258,22 @@ def discard_pose_edit_and_restore(mesh_long, payload):
 
     # 元の 0F スキン設定とウェイトを再バインド復元する
     skin_params = payload.get("skin_params") or {}
-    sc = cmds.skinCluster(
-        resolved_infs,
-        mesh_long,
-        toSelectedBones=True,
-        bindMethod=int(skin_params.get("bindMethod", 0)),
-        skinMethod=int(skin_params.get("skinningMethod", 0)),
-        obeyMaxInfluences=bool(skin_params.get("maintainMaxInfluences", False)),
-        maximumInfluences=max(1, int(skin_params.get("maxInfluences", 4))),
-        dropoffRate=max(0.1, min(10.0, float(skin_params.get("dropoffRate", 4.0)))),
-        normalizeWeights=int(skin_params.get("normalizeWeights", 1)),
-    )[0]
+    need_reparent = model_edit_core._has_reparentable_children(mesh_long)
+    dummy = common.TemporaryReparent().main(mode="create") if need_reparent else None
+    try:
+        if need_reparent and dummy is not None:
+            common.TemporaryReparent().main(mesh_long, dummyParent=dummy, mode="cut")
+        sc = _create_skin_cluster_for_restore(resolved_infs, mesh_long, skin_params)
+    finally:
+        if need_reparent and dummy is not None:
+            try:
+                common.TemporaryReparent().main(mesh_long, dummyParent=dummy, mode="parent")
+            except Exception:
+                pass
+            try:
+                common.TemporaryReparent().main(dummyParent=dummy, mode="delete")
+            except Exception:
+                pass
     _write_skin_weights_and_blend_om2(
         mesh_long, sc, payload, payload.get("weights") or [], payload.get("blend_weights")
     )

@@ -9,7 +9,7 @@ from ... import lang
 from ... import qt
 from ...qt import *
 from .. import rig_cleanup_helper
-from .core import _active_storage_dir as _get_storage_dir
+from ..model_edit.core import _active_storage_dir as _get_storage_dir
 
 class JointInspectTabMixin(object):
     """ジョイント診断 / 調整タブの UI 構築とイベント処理を提供する Mixin。"""

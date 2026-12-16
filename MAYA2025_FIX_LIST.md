@@ -1,44 +1,44 @@
 # Maya 2025〜2027 互換性チェック・修正リスト
 
-`README.md` に記載されている全機能を対象に、**Maya 2025〜2027（Python 3.11〜3.13 / PySide6・Qt6 / Maya 2022+ デフォーマ仕様）** での互換性・不具合を検証し、実施した修正および機能拡張の内容をまとめた一覧です。
-
-### マルチバージョン検証環境（全 59 スクリプト構文＆警告ゼロ確認済み）
-
-| Maya バージョン | Python | PySide6 / Qt6 | 構文エラー / 警告 | 備考 |
-| :--- | :--- | :--- | :---: | :--- |
-| **Maya 2025** | `3.11.4` | `6.5.3` | **0 / 0** | 全 59 `.py` ファイル確認済み・実機自動テスト（モデル修正 8 件・LRA／Freeze／単体ミラー 7 件・ポーズモデル修正 19 件・スキップ保存＆アウトライナー修復 6 件・ウェイト無しボーン＆スカート 7 件・補助ボーン 5 件・スライダー負荷対策・分割整合性監査）全 PASS |
-| **Maya 2026** | `3.11.9` | `6.5.3` | **0 / 0** | 全 59 `.py` ファイル確認済み・スキップ保存＆アウトライナー修復 6 件・ウェイト無しボーン＆スカート 7 件・ポーズモデル修正 19 件・補助ボーン 5 件テスト全 PASS |
-| **Maya 2027** | `3.13.9` | `6.8.3` | **0 / 0** | 全 59 `.py` ファイル構文・スキップ保存＆アウトライナー修復 6 件・ウェイト無しボーン＆スカート 7 件・ポーズモデル修正 19 件・補助ボーン 5 件テスト全 PASS・フォーク元共存起動確認済み |
-
----
-
 ## AIネイティブ開発 (AI-Powered Development)
 
 本フォークは、**最先端AIアシスタント（Antigravity / Gemini / Claude）とのペアプログラミング**により改良されています。
 
 ---
 
+`README.md` に記載されている全機能を対象に、**Maya 2025〜2027（Python 3.11〜3.13 / PySide6・Qt6 / Maya 2022+ デフォーマ仕様）** での互換性・不具合を検証し、実施した修正および機能拡張の内容をまとめた一覧です。
+
+### マルチバージョン検証環境（全 59 スクリプト構文＆警告ゼロ確認済み）
+
+| Maya バージョン | Python   | PySide6 / Qt6 | 構文エラー / 警告 | 備考                                                                                                                                                                                                                                                        |
+| :-------------- | :------- | :------------ | :---------------: | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Maya 2025**   | `3.11.4` | `6.5.3`       |     **0 / 0**     | 全 59 `.py` ファイル確認済み・実機自動テスト（モデル修正 8 件・LRA／Freeze／単体ミラー 7 件・ポーズモデル修正 19 件・スキップ保存＆アウトライナー修復 6 件・ウェイト無しボーン＆スカート 7 件・補助ボーン 5 件・スライダー負荷対策・分割整合性監査）全 PASS |
+| **Maya 2026**   | `3.11.9` | `6.5.3`       |     **0 / 0**     | 全 59 `.py` ファイル確認済み・スキップ保存＆アウトライナー修復 6 件・ウェイト無しボーン＆スカート 7 件・ポーズモデル修正 19 件・補助ボーン 5 件テスト全 PASS                                                                                                |
+| **Maya 2027**   | `3.13.9` | `6.8.3`       |     **0 / 0**     | 全 59 `.py` ファイル構文・スキップ保存＆アウトライナー修復 6 件・ウェイト無しボーン＆スカート 7 件・ポーズモデル修正 19 件・補助ボーン 5 件テスト全 PASS・フォーク元共存起動確認済み                                                                        |
+
+---
+
 ## README 機能別 修正サマリー
 
-| README の機能項目 | 修正前の問題 | 対応状況 |
-| :--- | :--- | :---: |
-| **インストール（ApplicationPlugins / 起動）** | `PackageContents.xml` の `<Components>` が `win64` のみ／Qt6 非推奨属性 `AA_EnableHighDpiScaling` 呼び出し | 修正済 |
-| **基本 UI 表示 2（0-1 / 0-100）** | `QButtonGroup.button(int)` へ `float` を渡していた | 修正済 |
-| **ジョイント選択（ヘッダー右クリック）** | `original_selection` の `None` 参照・列外クリック時の範囲外アクセス | 修正済 |
-| **入力方法 4 種類（スピンボックス / スライダー等）** | Qt6 廃止済み `QApplication.setActiveWindow()`・`QWheelEvent.delta()` 呼び出しでクラッシュ | 修正済 |
-| **入力モード / 検索 UI** | `self.add_but`・`self.clear_search_but` の属性名重複上書き | 修正済 |
-| **ウェイトロック（Lock Wt / Unlock Wt 右クリック）** | Maya 2022+ の `columnIntersectsSelection` 引数仕様変更未対応で全頂点ロックが機能しない | 修正済 |
-| **スムース設定ウィンドウ（SS ボタン）** | `QSlider.setValue(float)` で起動時に `TypeError` クラッシュ＋ホイール操作でクラッシュ | 修正済 |
-| **Freeze / Freeze_M** | Maya 2022+ クラスター（`componentTags`）で `IndexError`、子無しノードで `TypeError`、未スキニング時のシェイプ誤削除リスク | 修正済 |
-| **Simple Weight Copy / Paste** | アトリビュート名に余計な半角スペース（`' .skm'` 等）、`protect_pat` タイポ、`xml_name` 未定義リスク | 修正済 |
-| **Transfer Weight Multiple** | コンポーネント選択が頂点（`float3`）のみ対象、`cmds.skinCluster` にトランスフォーム渡し、`WINDOW` 未チェック | 修正済 |
-| **Vertex Weight Copy / Paste** | `cmds.skinCluster` にトランスフォーム渡し、右クリックメニューが `exec_()` でクラッシュ | 修正済 |
-| **Excel like Cell Copy / Paste（右クリックメニュー）** | PySide6 廃止済み `QMenu.exec_()` 呼び出しで確実にクラッシュ | 修正済 |
-| **Weight_Symmetrize / Auto_Symmetry / 命名規則エディタ** | 未使用の `import imp` による Python 3.12+ 起動エラー、`_R` 末尾リネームのタイポ、ブレンドシェイプ併用時の `skinCluster` 取得失敗 | 修正済 |
-| **Mesh Marge with Skinning** | フルパス記号（パイプ記号）付きで `cmds.rename` して `RuntimeError`、`qt.Callback` 呼び出しミスで Undo チャンク無効 | 修正済 |
-| **Toggle Mute Skinning** | 子無しメッシュ選択時に `cmds.ls(None, type='transform')` でシーン全メッシュがミュートされる | 修正済 |
-| **Go Maya Export / Import** | `.json` ファイルを `.ma` として読み込もうとして確実にエラー | 修正済 |
-| **Add / Remove / Remove Unused Influences** | `weighted_influences` が `None` で `TypeError`、`cmds.skinCluster` へのノード直接渡し | 修正済 |
+| README の機能項目                                        | 修正前の問題                                                                                                                     | 対応状況 |
+| :------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------- | :------: |
+| **インストール（ApplicationPlugins / 起動）**            | `PackageContents.xml` の `<Components>` が `win64` のみ／Qt6 非推奨属性 `AA_EnableHighDpiScaling` 呼び出し                       |  修正済  |
+| **基本 UI 表示 2（0-1 / 0-100）**                        | `QButtonGroup.button(int)` へ `float` を渡していた                                                                               |  修正済  |
+| **ジョイント選択（ヘッダー右クリック）**                 | `original_selection` の `None` 参照・列外クリック時の範囲外アクセス                                                              |  修正済  |
+| **入力方法 4 種類（スピンボックス / スライダー等）**     | Qt6 廃止済み `QApplication.setActiveWindow()`・`QWheelEvent.delta()` 呼び出しでクラッシュ                                        |  修正済  |
+| **入力モード / 検索 UI**                                 | `self.add_but`・`self.clear_search_but` の属性名重複上書き                                                                       |  修正済  |
+| **ウェイトロック（Lock Wt / Unlock Wt 右クリック）**     | Maya 2022+ の `columnIntersectsSelection` 引数仕様変更未対応で全頂点ロックが機能しない                                           |  修正済  |
+| **スムース設定ウィンドウ（SS ボタン）**                  | `QSlider.setValue(float)` で起動時に `TypeError` クラッシュ＋ホイール操作でクラッシュ                                            |  修正済  |
+| **Freeze / Freeze_M**                                    | Maya 2022+ クラスター（`componentTags`）で `IndexError`、子無しノードで `TypeError`、未スキニング時のシェイプ誤削除リスク        |  修正済  |
+| **Simple Weight Copy / Paste**                           | アトリビュート名に余計な半角スペース（`' .skm'` 等）、`protect_pat` タイポ、`xml_name` 未定義リスク                              |  修正済  |
+| **Transfer Weight Multiple**                             | コンポーネント選択が頂点（`float3`）のみ対象、`cmds.skinCluster` にトランスフォーム渡し、`WINDOW` 未チェック                     |  修正済  |
+| **Vertex Weight Copy / Paste**                           | `cmds.skinCluster` にトランスフォーム渡し、右クリックメニューが `exec_()` でクラッシュ                                           |  修正済  |
+| **Excel like Cell Copy / Paste（右クリックメニュー）**   | PySide6 廃止済み `QMenu.exec_()` 呼び出しで確実にクラッシュ                                                                      |  修正済  |
+| **Weight_Symmetrize / Auto_Symmetry / 命名規則エディタ** | 未使用の `import imp` による Python 3.12+ 起動エラー、`_R` 末尾リネームのタイポ、ブレンドシェイプ併用時の `skinCluster` 取得失敗 |  修正済  |
+| **Mesh Marge with Skinning**                             | フルパス記号（パイプ記号）付きで `cmds.rename` して `RuntimeError`、`qt.Callback` 呼び出しミスで Undo チャンク無効               |  修正済  |
+| **Toggle Mute Skinning**                                 | 子無しメッシュ選択時に `cmds.ls(None, type='transform')` でシーン全メッシュがミュートされる                                      |  修正済  |
+| **Go Maya Export / Import**                              | `.json` ファイルを `.ma` として読み込もうとして確実にエラー                                                                      |  修正済  |
+| **Add / Remove / Remove Unused Influences**              | `weighted_influences` が `None` で `TypeError`、`cmds.skinCluster` へのノード直接渡し                                            |  修正済  |
 
 ---
 
@@ -142,24 +142,28 @@ Maya 2025 互換化に続き、実務運用で発生した不具合の解消お�
 
 ### サマリー一覧
 
-| カテゴリ | 主な対応内容 | 対象ファイル |
-| :--- | :--- | :--- |
-| **ウィンドウ制御・起動安定化** | Maya 背面潜り込み防止（Qt + Win32 オーナー固定）、起動時の二重開閉・チラつき解消、`ApplicationPlugins` 配置互換＆二重初期化ガード、Windows メニュー空サブメニュー防止・自動再構築 | `qt.py`, `editor/state.py`, `editor/widgets.py`, `siweighteditor.py`, `userSetup.py`, `startup.py` |
-| **Undo / スライダー刷新** | 1 ドラッグ = 1 Undo 化、`Add`/`Add%` 基準計算修正、Undo 破壊・閉鎖後エラー・履歴汚染・Undo 無効化リーク解消 | `bake_skin_weight_improve.py`, `qt.py`, `siweighteditor.py`, `editor/*`, `modeling.py`, `weight_transfer_multiple.py` |
-| **正規化警告の抑止** | `Specified weights required modification for normalization.` の警告出力を Undo 非汚染で抑止 | `bake_skin_weight_improve.py`, `tools/rig_cleanup_helper.py`, `tools/model_edit_window.py` |
-| **モデル修正タブの安全性向上** | 0 フレームの回転 XYZ 不正値混入バグ修正、記憶ジョイントの `[キャラ名]_Hips` 確認、同名メッシュ JSON 衝突解消・修正中優先＆エラー継続・復元先厳密解決・`skinCluster` 再バインド堅牢化＆検証 | `tools/model_edit_window.py`, `tools/rig_cleanup_helper.py` |
-| **選択ボーン回転フリーズ** | 現在回転を `jointOrient` へ焼き込んで 0F = 0 に固定、選択ボーンと全子ボーンのキー退避＆書き戻し（0F 以降は元の値をそのまま復元） | `tools/rig_cleanup_helper.py`, `tools/model_edit_window.py` |
-| **バインド / ミラー＆コピー新設** | ボーンの安全バインド、高精度ミラー＆コピー、ウェイト無しメッシュ一覧バインド専用ウィンドウ（非表示オブジェクト除外） | `tools/rig_cleanup_helper.py`, `tools/weight_mirror_copy_helper.py`, `tools/unweighted_bind_window.py`, `tools/model_edit_window.py` |
-| **ジョイント検索 / ピッカー** | 非モーダル検索ウィンドウ（リアルタイム絞り込み・範囲／左右フィルタ・統計表示・厳密一致・シーン選択同期）および人型／実スケルトン 2D ボーンピッカー連携 | `editor/widgets.py`, `editor/view_controller.py`, `tools/bone_picker_window.py` |
-| **Bone Vis 改良 ＆ メニュー／コピー** | ウェイト 0 選択ボーンのラベル・マーカー視覚化（接続ライン非表示）、Shift/Ctrl 右クリックメニュー日本語化、数値セル／ボーン名ヘッダーからのボーン名コピー | `viewport/bone_visualizer.py`, `siwe_bone_visualizer.py`, `editor/weight_ops.py`, `editor/view_controller.py` |
-| **ツールバー / Remap UI 改善** | 追加機能ボタンを `+View`（表示系）と `+Win`（ウィンドウ系）へ分離・色分け、Bone Weight Remap 上部ガイド追加 | `editor/ui_builder.py`, `tools/bone_remap_window.py` |
-| **ジョイント修正タブ拡張** | タブ名を「ジョイント修正」へ改称、LRA リアルタイム修正（子ボーン固定）、`Freeze Transformations`（`Rotate` / `Joint orient` 選択式）、選択ボーンのみミラージョイント（既存反対側ボーンのキー退避＆再書込対応） | `tools/rig_cleanup_helper.py`, `tools/model_edit/joint_edit_tab.py` |
-| **Model Edit モジュール分割** | 約 6,358 行の `model_edit_window.py` を `tools/model_edit/` パッケージ（コア＋6 タブ Mixin）＋ファサードへ分割し保守性を向上 | `tools/model_edit_window.py`, `tools/model_edit/*` |
-| **ポーズモデル修正タブ新設** | ポージング状態（例：190F）のまま頂点・トポロジを修正して Aポーズ（0F）へハイブリッド逆算復元＆再バインドする専用タブおよびパッケージを新設（Maya 2025〜2027 全 19 項目テスト PASS） | `tools/pose_model_edit/*`, `tools/model_edit_window.py`, `editor/view_controller.py` |
-| **スライダー高負荷・クラッシュ修正** | モデル修正＆再バインド後にウェイト調整スライダーが重くなり大きく動かすとクラッシュする不具合（毎ティック JSON 全件読込＋PySide6 `lambda` 接続）を解消 | `tools/model_edit/core.py`, `tools/model_edit/model_bone_tab.py`, `tools/pose_model_edit/*`, `editor/*` |
-| **ウェイト無しボーン一覧バインド＆足めり込み回避** | 全スキニングメッシュ基準でウェイト 0 ボーンを抽出する専用ウィンドウ、スカート／チェーン綺麗な自動ウェイト（最大インフルエンス 3・セーフウェイトハンマー付き）、2 カラム選択 UI ＆ `offsetParentMatrix` / `smoothStep` / `parentMatrix` / RBF / 揺れ別レイヤー構成を実装 | `tools/unweighted_bone_bind/*`, `tools/model_edit/bind_mirror_tab.py`, `tools/model_edit_window.py` |
-| **アウトライナー消失・ロック残留バグ修正** | `_suspend_maya_ui_during_batch()` 内の `outlinerEditor(lockMainConnection=True)` による `lockedList1` 固定・オブジェクト全非表示バグと `cmds.refresh(query=True, suspend=True)` 無効フラグを解消し、`worldList` 自己修復ガードを追加 | `tools/model_edit/model_bone_tab.py` |
-| **既存 JSON 再利用・ドッキング安定化** | ウェイト保存スキップ（既存 JSON 再利用＋自動保存安全ガード）を追加し、`workspaceControl` 埋め込み二重破棄防止と `Dock Enable`（既定 OFF）再起動安定化を実施（補助ボーンタブ `tools/helper_bone/` は一時非表示として収録） | `tools/model_edit/*`, `tools/model_edit_window.py`, `tools/helper_bone/*`, `qt.py`, `siweighteditor.py`, `editor/ui_builder.py` |
+| カテゴリ                                           | 主な対応内容                                                                                                                                                                                                                                                            | 対象ファイル                                                                                                                         |
+| :------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------- |
+| **ウィンドウ制御・起動安定化**                     | Maya 背面潜り込み防止（Qt + Win32 オーナー固定）、起動時の二重開閉・チラつき解消、`ApplicationPlugins` 配置互換＆二重初期化ガード、Windows メニュー空サブメニュー防止・自動再構築                                                                                       | `qt.py`, `editor/state.py`, `editor/widgets.py`, `siweighteditor.py`, `userSetup.py`, `startup.py`                                   |
+| **Undo / スライダー刷新**                          | 1 ドラッグ = 1 Undo 化、`Add`/`Add%` 基準計算修正、Undo 破壊・閉鎖後エラー・履歴汚染・Undo 無効化リーク解消                                                                                                                                                             | `bake_skin_weight_improve.py`, `qt.py`, `siweighteditor.py`, `editor/*`, `modeling.py`, `weight_transfer_multiple.py`                |
+| **正規化警告の抑止**                               | `Specified weights required modification for normalization.` の警告出力を Undo 非汚染で抑止                                                                                                                                                                             | `bake_skin_weight_improve.py`, `tools/rig_cleanup_helper.py`, `tools/model_edit_window.py`                                           |
+| **モデル修正タブの安全性向上**                     | 0 フレームの回転 XYZ 不正値混入バグ修正、記憶ジョイントの `[キャラ名]_Hips` 確認、同名メッシュ JSON 衝突解消・修正中優先＆エラー継続・復元先厳密解決・`skinCluster` 再バインド堅牢化＆検証                                                                              | `tools/model_edit_window.py`, `tools/rig_cleanup_helper.py`                                                                          |
+| **選択ボーン回転フリーズ**                         | 現在回転を `jointOrient` へ焼き込んで 0F = 0 に固定、選択ボーンと全子ボーンのキー退避＆書き戻し（0F 以降は元の値をそのまま復元）                                                                                                                                        | `tools/rig_cleanup_helper.py`, `tools/model_edit_window.py`                                                                          |
+| **バインド / ミラー＆コピー新設**                  | ボーンの安全バインド、高精度ミラー＆コピー、ウェイト無しメッシュ一覧バインド専用ウィンドウ（非表示オブジェクト除外）                                                                                                                                                    | `tools/rig_cleanup_helper.py`, `tools/weight_mirror_copy_helper.py`, `tools/unweighted_bind_window.py`, `tools/model_edit_window.py` |
+| **ジョイント検索 / ピッカー**                      | 非モーダル検索ウィンドウ（リアルタイム絞り込み・範囲／左右フィルタ・統計表示・厳密一致・シーン選択同期）および人型／実スケルトン 2D ボーンピッカー連携                                                                                                                  | `editor/widgets.py`, `editor/view_controller.py`, `tools/bone_picker_window.py`                                                      |
+| **Bone Vis 改良 ＆ メニュー／コピー**              | ウェイト 0 選択ボーンのラベル・マーカー視覚化（接続ライン非表示）、Shift/Ctrl 右クリックメニュー日本語化、数値セル／ボーン名ヘッダーからのボーン名コピー                                                                                                                | `viewport/bone_visualizer.py`, `siwe_bone_visualizer.py`, `editor/weight_ops.py`, `editor/view_controller.py`                        |
+| **ツールバー / Remap UI 改善**                     | 追加機能ボタンを `+View`（表示系）と `+Win`（ウィンドウ系）へ分離・色分け、Bone Weight Remap 上部ガイド追加                                                                                                                                                             | `editor/ui_builder.py`, `tools/bone_remap_window.py`                                                                                 |
+| **ジョイント修正タブ拡張**                         | タブ名を「ジョイント修正」へ改称、LRA リアルタイム修正（子ボーン固定）、`Freeze Transformations`（`Rotate` / `Joint orient` 選択式）、選択ボーンのみミラージョイント（既存反対側ボーンのキー退避＆再書込対応）                                                          | `tools/rig_cleanup_helper.py`, `tools/model_edit/joint_edit_tab.py`                                                                  |
+| **Model Edit モジュール分割**                      | 約 6,358 行の `model_edit_window.py` を `tools/model_edit/` パッケージ（コア＋6 タブ Mixin）＋ファサードへ分割し保守性を向上                                                                                                                                            | `tools/model_edit_window.py`, `tools/model_edit/*`                                                                                   |
+| **ポーズモデル修正タブ新設**                       | ポージング状態（例：190F）のまま頂点・トポロジを修正して Aポーズ（0F）へハイブリッド逆算復元＆再バインドする専用タブおよびパッケージを新設（Maya 2025〜2027 全 19 項目テスト PASS）                                                                                     | `tools/pose_model_edit/*`, `tools/model_edit_window.py`, `editor/view_controller.py`                                                 |
+| **スライダー高負荷・クラッシュ修正**               | モデル修正＆再バインド後にウェイト調整スライダーが重くなり大きく動かすとクラッシュする不具合（毎ティック JSON 全件読込＋PySide6 `lambda` 接続）を解消                                                                                                                   | `tools/model_edit/core.py`, `tools/model_edit/model_bone_tab.py`, `tools/pose_model_edit/*`, `editor/*`                              |
+| **ウェイト無しボーン一覧バインド＆足めり込み回避** | 全スキニングメッシュ基準でウェイト 0 ボーンを抽出する専用ウィンドウ、スカート／チェーン綺麗な自動ウェイト（最大インフルエンス 3・セーフウェイトハンマー付き）、2 カラム選択 UI ＆ `offsetParentMatrix` / `smoothStep` / `parentMatrix` / RBF / 揺れ別レイヤー構成を実装 | `tools/unweighted_bone_bind/*`, `tools/model_edit/bind_mirror_tab.py`, `tools/model_edit_window.py`                                  |
+| **アウトライナー消失・ロック残留バグ修正**         | `_suspend_maya_ui_during_batch()` 内の `outlinerEditor(lockMainConnection=True)` による `lockedList1` 固定・オブジェクト全非表示バグと `cmds.refresh(query=True, suspend=True)` 無効フラグを解消し、`worldList` 自己修復ガードを追加                                    | `tools/model_edit/model_bone_tab.py`                                                                                                 |
+| **既存 JSON 再利用・ドッキング安定化**             | ウェイト保存スキップ（既存 JSON 再利用＋自動保存安全ガード）を追加し、`workspaceControl` 埋め込み二重破棄防止と `Dock Enable`（既定 OFF）再起動安定化を実施                                                                                                             | `tools/model_edit/*`, `tools/model_edit_window.py`, `qt.py`, `siweighteditor.py`, `editor/ui_builder.py`                             |
+| **補助ボーンタブ表示 ＆ 旧試験タブ分離**           | 「補助ボーン（`helper_bone`）」タブを表示有効化し、今後削除予定の旧試験タブ（`joint_inspect` / `ref_joint`）をウィンドウから分離して `tools/_deprecated/` へ一時退避                                                                                                    | `tools/helper_bone/*`, `tools/_deprecated/*`, `tools/model_edit_window.py`, `siweighteditor.py`                                      |
+| **多角形・シンメトリー検査 ＆ タブ表示設定**       | 5角形以上の多角形・不正ポリゴン一括検出＆巡回確認、ワールド／オブジェクト空間シンメトリー崩壊チェック、UI からのタブ表示／非表示カスタマイズ＆自動保存を実装                                                                                                             | `tools/model_edit/mesh_check_helper.py`, `tools/model_edit/cleanup_tab.py`, `tools/model_edit_window.py`                             |
+| **モデル修正安全強化 ＆ 裏面メッシュ作成**         | `Auto` 復元時のミラー／頂点番号入替検知フォールバック、シーン開き直し時の「修正中」自動復帰、選択 JSON の `_old` 退避＆ `_backups` バックアップ、全 7 タブ縦スクロール統一、UV 維持・内側オフセット対応の裏面メッシュ作成機能を追加                                      | `tools/model_edit/core.py`, `tools/model_edit/model_bone_tab.py`, `tools/model_edit/backface_window.py`, `create_backface_mesh.py`   |
+| **ポーズ修正安定化・起動画面 ＆ `Filter` 修正**    | ポーズ修正の `bindMethod=2, 3` 再バインド OpenGL エラー解消＆RAM 退避時の重複分裂防止、ツールボックス起動画面（`ToolboxStartupSplash`）追加、メイン画面 `Filter`・列検索の 5 不具合修正（`Focus` OFF・`hilite_flag` 残存・頂点保持・複数メッシュ除外・`Keep Bone` 連携） | `tools/pose_model_edit/*`, `tools/model_edit/progress_dialog.py`, `tools/model_edit_window.py`, `editor/*`                           |
 
 ---
 
@@ -489,5 +493,107 @@ Maya 2025 互換化に続き、実務運用で発生した不具合の解消お�
   - 内容：
     - **既存 JSON 再利用モード（`skip_weight_save_chk`）**：`find_disk_json_for_mesh()` と `has_mesh_weights_changed_since_json()` により、ディスク JSON と現ウェイトが一致するメッシュは保存をスキップして既存 JSON を再利用（未保存またはウェイト変更ありの場合は安全のため自動で JSON 保存）。
     - **ドッキング・`workspaceControl` 安定化**：`embed_widget_in_workspace_control()` を新設し、ドッキング時は Qt 側の二重 `deleteLater()` を抑止して C++ クラッシュを防止、`Dock Enable`（既定 OFF）切替時の再構築手順を安全化。
-    - **補助ボーンタブ（`tools/helper_bone/`）**：肘補助ボーン（`multDoubleLinear` / `multDL` ＋ `unitConversion` および `poseInterpolator` RBF 駆動＋簡易 NURBS コントローラー＋モデル / ボーン修正 Step 2 連携）を収録しつつ、`TAB_VISIBILITY["helper_bone"] = False` として初期状態では一時非表示に設定。
+    - **補助ボーン作成タブ（`tools/helper_bone/`）の新設・初期表示有効化 ＆ 旧試験タブの分離退避（`tools/_deprecated/`）**：
+      - 対象：`Contents/scripts/siweighteditor_improve/tools/helper_bone/`（`__init__.py`、`elbow_rig.py`、`helper_bone_tab.py` 新規）、`Contents/scripts/siweighteditor_improve/tools/model_edit/model_bone_tab.py`、`Contents/scripts/siweighteditor_improve/tools/model_edit_window.py`
+      - **肘補助ボーン自動配置＆簡易 NURBS コントローラー（`elbow_rig.py` / `helper_bone_tab.py`）**：
+        - `_LeftShoulder` / `_LeftArm` / `_LeftForeArm`（左右対応）の腕ボーンを自動検出・手動指定でき、0F（A ポーズ）基準で肘の補助ボーン（外側 1 本構成／外側＋内側 2 本構成）と手動微調整用の簡易 NURBS コントローラーを既存キーフレームを壊さずに自動配置。
+        - 駆動方式は 2 種類から選択可能：
+          - **軽量リニア方式**：`_resolve_mult_dl_node_type()` により Maya 2026 以降は `multDL`、Maya 2025 以前は `multDoubleLinear` を警告なしで自動選択し、`unitConversion` と組み合わせて肘曲げ角度に応じた追従回転・オフセット移動を駆動。
+          - **RBF ソルバー方式**：Maya 標準 `poseInterpolator` プラグインを用いて任意フレーム・任意ポーズの追加・削除・形状補正に対応。
+        - 「モデル / ボーン修正」セッションとの連動（修正中状態の検知および Step 2 再バインド時の補助ボーン自動取り込み）、既存スキンクラスタへのウェイト 0 インフルエンス追加、および構築済みリグの一覧管理・コントローラー選択・全関連ノードのクリーン解除を実装し、`TAB_VISIBILITY["helper_bone"] = True` として初期表示を有効化。
+      - **旧試験タブの分離退避**：今後削除予定の旧試験機能 `joint_inspect`（ジョイント診断 / 調整）と `ref_joint`（リファレンス軸上書き）を `ModelEditWindow`（継承 Mixin・タブ登録・状態変数）および `siweighteditor.py` から分離し、`joint_inspect_tab.py` / `ref_joint_tab.py` / `reference_joint_helper.py` の 3 ファイルを `Contents/scripts/siweighteditor_improve/tools/_deprecated/` へ一時退避。
     - **マルチバージョン検証**：スキップ保存＆アウトライナー修復テスト（6 件）・ウェイト無しボーン＆足めり込み回避テスト（7 件）・補助ボーンテスト（5 件）・全 59 ファイル構文＆禁止語監査を **Maya 2025 / 2026 / 2027** すべてで実行し全 PASS 確認済み。
+
+---
+
+### 15. 多角形・不正ポリゴン一括検出、シンメトリー崩壊チェック ＆ ユーザーによるタブ表示カスタマイズ
+
+- **多角形・不正ポリゴン一括検出機能（ポリゴンカウンター／AriPolygonCounter 参考・非破壊）**
+  - 対象：`Contents/scripts/siweighteditor_improve/tools/model_edit/mesh_check_helper.py`（新規）、`Contents/scripts/siweighteditor_improve/tools/model_edit/cleanup_tab.py`、`Contents/scripts/siweighteditor_improve/tools/model_edit_window.py`
+  - 内容：
+    - `collect_polygon_meshes_from_selection()` で選択メッシュ・コンポーネントに加え、トランスフォームグループ配下の非中間ポリゴンメッシュを自動展開して一括スキャン可能にした。
+    - `inspect_mesh_polygons()` において OpenMaya API 2.0（`MItMeshPolygon` / `MItMeshEdge`）と `cmds.polyInfo(nonManifoldEdges=True, nonManifoldVertices=True)` を併用し、**5角形以上の多角形（5角・6角・7角以上の内訳）**・三角形・四角形・凹面・非平面（許容誤差調整可）・ラミナフェース（`isLamina()` と同一頂点集合ハッシュを併用）・非多様体エッジ / 頂点・面積 0 フェース・長さ 0 エッジ・境界エッジを高精度かつ非破壊で一括集計。
+    - `cleanup_tab.py` 全体を `QScrollArea` 化し、色分けされたカテゴリ別ワンクリック選択ボタン、**多角形 1 面巡回バー（`◀ 前の多角形` / `次の多角形 ▶`・任意 `viewFit` フォーカス対応）**、およびメッシュ別集計テーブル（行ダブルクリックでメッシュ選択）を追加。
+
+- **シンメトリー崩壊チェック機能（オブジェクト空間 / ワールド空間）**
+  - 対象：`Contents/scripts/siweighteditor_improve/tools/model_edit/mesh_check_helper.py`、`Contents/scripts/siweighteditor_improve/tools/model_edit/cleanup_tab.py`
+  - 内容：
+    - `check_mesh_symmetry()` を新設し、空間ハッシュグリッド（$O(N)$ 近傍探索）により **ワールド空間（`MSpace.kWorld`）** または **オブジェクト空間（`MSpace.kObject`）** での X / Y / Z 軸ミラー対称性を高速検証。
+    - 許容誤差内の 1 対 1 距離昇順ペアリングに加え、頂点バレンス（`MItMeshVertex.numConnectedEdges()`）によるトポロジ対称性チェック、中心面付近の **中心線ズレ頂点（Seam-Drift）** の分離検出、およびクロス空間診断ヒント（例：オブジェクト空間では対称だがワールド空間で移動・回転・ピボットによりズレている場合の案内）を実装。
+    - UI 上に OK / NG サマリーバナー・メッシュ別結果テーブル（行ダブルクリックで崩壊頂点を選択）・「崩壊頂点を選択」「中心線ズレ選択」ボタンを配置。
+
+- **ユーザーによるタブ表示 / 非表示カスタマイズ機能（UI 切替 ＆ 自動保存）**
+  - 対象：`Contents/scripts/siweighteditor_improve/tools/model_edit/core.py`、`Contents/scripts/siweighteditor_improve/tools/model_edit_window.py`
+  - 内容：
+    - `load_model_edit_prefs()` / `save_model_edit_prefs()` に `tab_visibility`（`{タブキー: bool}`）を追加し、ユーザーのタブ表示設定を `model_edit_prefs.json` へ永続保存（起動時・ドッキング切替時に自動復元）。
+    - 下部共通バーに **「タブ表示」ボタン**（非表示タブがある場合は `タブ表示 (表示数/総数)` 表記と配色変化で識別）を追加し、上方向へ展開するチェック付きポップアップメニューから各タブの ON / OFF と「すべて表示（既定へ戻す）」を操作可能にした。
+    - タブバー見出しの **右クリックメニュー**（`CustomContextMenu`）に対応し、「このタブを非表示（`<タブ名>`）」・全タブチェック一覧・「すべて表示」を直接操作可能にした。
+    - 最後の 1 タブを非表示にできない安全ガード（メニュー無効化＋ブロック通知）、現在選択中タブ非表示時の別タブ自動切替、および全タブ非表示状態の破損設定ファイルからの自動回復を実装。
+
+- **マルチバージョン検証結果**
+  - ポリゴンカウンター＆シンメトリー崩壊チェック（4 ケース）およびユーザーによるタブ表示カスタマイズ（5 ケース）、ならびに全 65 `.py` ファイルの AST 構文解析＆規約監査を **Maya 2025 / Maya 2026 / Maya 2027** の全 3 バージョンで実行し、全項目 **PASS** を確認済み。
+
+---
+
+### 16. モデル修正の安全性強化（ミラー検知・状態自動復帰・`_old` / `_backups` 管理）・ウィンドウ改善 ＆ おまけ機能（裏面メッシュ作成）
+
+- **`Auto` 復元モードのミラー・頂点番号入替検知と安全ガード**
+  - 対象：`Contents/scripts/siweighteditor_improve/tools/model_edit/core.py`、`Contents/scripts/siweighteditor_improve/tools/model_edit/model_bone_tab.py`
+  - 原因：ミラー等により「頂点数は元と同じだが頂点番号順が左右・部位単位で入れ替わった」メッシュに対し、`Auto` モードが頂点数一致のみを根拠にインデックス優先復元を実行し、左右ボーンのウェイトが逆転・破綻するケースがあった。
+  - 修正内容：`_should_use_index_mode_for_auto()` を追加し、`Auto` かつ頂点数一致の場合でも元座標と現在座標の対応ズレ（X 符号反転や頂点番号シャッフル）を自動検査して、入れ替えを検知した場合は自動で **サーフェス重心補間（`surface`）** へ切り替えるよう修正（通常のスカルプト移動では `index` を維持、自動切替時はサマリーへ `Surf(Auto->Surf)` を表示）。
+
+- **シーン開き直し時の「修正中」自動復帰 ＆ 事故防止 JSON 管理（削除廃止・`_old` 移動・`_backups` バックアップ）**
+  - 対象：`Contents/scripts/siweighteditor_improve/tools/model_edit/core.py`、`Contents/scripts/siweighteditor_improve/tools/model_edit/model_bone_tab.py`、`Contents/scripts/siweighteditor_improve/tools/model_edit_window.py`
+  - 内容：
+    - `register_model_edit_scene_callbacks()`（`MSceneMessage.kAfterOpen` 監視）および `reset_restored_records_to_editing()` を実装し、修正完了後にシーンを開き直した際も復元済み（`restored`）レコードを自動で「修正中（`editing`）」へ戻して一覧を更新するよう改善（一覧更新時に対象メッシュが未バインドだった場合も自動復帰）。
+    - 事故防止のため一覧下の **「選択 JSON 削除」ボタンを廃止** し、代わりに **「選択 JSON を `_old` へ移動」ボタン**（`archive_selected_records_to_old()`：`_old` フォルダ自動作成＆退避＋一覧自動更新）を配置。
+    - `backup_json_files_to_timestamp_dir()` による **「JSON バックアップ (`_backups`)」ボタン** を追加し、`_backups/YYYYMMDD_HHMMSS/` フォルダを作成して保存フォルダ内の全ウェイト JSON を一括コピー保存できるようにした（同秒重複時は連番付与で非上書き）。
+
+- **ウィンドウタイトル刷新 ＆ 全 7 タブ縦スクロール統一**
+  - 対象：`Contents/scripts/siweighteditor_improve/tools/model_edit_window.py`、`Contents/scripts/siweighteditor_improve/tools/model_edit/model_bone_tab.py`、`Contents/scripts/siweighteditor_improve/tools/pose_model_edit/pose_edit_tab.py`
+  - 内容：`ModelEditWindow` の表示タイトルを **「リグ＆モデル ツールボックス - SIWeightEditor Improve」**（英語：`Rig & Model Toolbox - SIWeightEditor Improve`）へ改称し、未対応だった `model_bone` / `pose_edit` タブも `QScrollArea` 化して全 7 タブすべてを縦スクロール対応に統一。
+
+- **おまけ機能：裏面メッシュ作成（UV 維持・内側オフセット）**
+  - 対象：`Contents/scripts/siweighteditor_improve/tools/model_edit/backface_window.py`（新規）、`Contents/scripts/create_backface_mesh.py`（単体起動ラッパー）、`Contents/scripts/siweighteditor_improve/tools/model_edit/model_bone_tab.py`、`Contents/scripts/siweighteditor_improve/tools/model_edit_window.py`
+  - 内容：
+    - 「モデル / ボーン修正」タブ最下部のおまけ機能枠から起動できる `BackfaceMeshWindow`（`qt.SubWindow` 継承・`WindowCloseButtonHint` 明示およびフッター「閉じる」ボタンによるクローズ対応）を追加。
+    - 選択メッシュ全体・フェース部分選択の両方に対応し、元メッシュと UV（`map1` 等）を壊さずに複製・不要中間シェイプ整理・法線反転を行い、Maya 標準 `polyMoveVertex`（`localTranslateZ`）方式により `.pnts`（tweak）残存メッシュでも頂点位置が崩れないリアルタイム内側オフセット調整・やり直し削除・ヒストリ焼き込み確定を提供（従来の `import create_backface_mesh; create_backface_mesh.show()` 単体起動とも互換維持）。
+
+- **Maya 2025 実機検証結果**
+  - 上記変更に対する Maya 2025（`mayapy.exe`）実機自動テスト計 9 項目（モデル修正安全強化・シーン開き直し・`_old` / `_backups` 4 件 ＋ 裏面メッシュ作成・`.pnts` 回帰・ウィンドウ統合・全 7 タブ縦スクロール 5 件）を実行し、全項目 **PASS** を確認済み。
+
+---
+
+### 17. ポーズモデル修正の安定化・ツールボックス起動画面追加 ＆ メイン画面 `Filter` 機能の不具合修正
+
+- **ポーズモデル修正タブの再バインド OpenGL エラー解消 ＆ RAM 退避時の重複分裂修正**
+  - 対象：`Contents/scripts/siweighteditor_improve/tools/pose_model_edit/core.py`、`Contents/scripts/siweighteditor_improve/tools/pose_model_edit/storage.py`、`Contents/scripts/siweighteditor_improve/tools/pose_model_edit/pose_edit_tab.py`
+  - 原因：
+    - `discard_pose_edit_and_restore()`（修正破棄して元の Aポーズへ戻す）の再バインド処理で元の `bindMethod` を直接 `cmds.skinCluster` へ渡していたため、`Heat Map`（`bindMethod=2`）や `Geodesic Voxel`（`bindMethod=3`）のメッシュで `RuntimeError: Unable to create an offscreen OpenGL buffer.` や重いボクセル計算が発生していた。
+    - RAM 保持モード中にシーン保存（`MSceneMessage.kBeforeSave`）が走ってディスク JSON へ自動退避されると、`list_all_pose_records()` が RAM 側とディスク側の同一 `record_id` を両方列挙して一覧が 2 行に分裂し、完了後も退避 JSON 側が `editing` のまま残っていた。
+  - 修正内容：
+    - `finish_pose_edit_and_restore()` と `discard_pose_edit_and_restore()` の再バインド生成を `_create_skin_cluster_for_restore()`（生成時は軽量な `bindMethod=0` を用い、直後に元の `skinningMethod` / `bindMethod` / `dropoffRate` / `maxInfluences` 等を属性復元する方式）へ統一。
+    - `list_all_pose_records()` で RAM 上に同一 `record_id` が存在する場合は退避ディスク JSON の重複列挙を抑止し、修正完了・破棄時のステータス更新で RAM と退避ディスク JSON の双方を同期更新するよう修正。
+
+- **リグ＆モデル ツールボックスの起動画面（`ToolboxStartupSplash`）追加**
+  - 対象：`Contents/scripts/siweighteditor_improve/tools/model_edit/progress_dialog.py`、`Contents/scripts/siweighteditor_improve/editor/view_controller.py`、`Contents/scripts/siweighteditor_improve/tools/model_edit_window.py`
+  - 内容：
+    - フレームレスのダークカード型ローディング画面 `ToolboxStartupSplash`（タイトル・現在の読み込みステップ・進捗％・プログレスバー・親ウィンドウ中央配置・`ExcludeUserInputEvents` 描画更新・コンテキストマネージャ対応）を新設。
+    - `open_model_edit_window()` で新規起動ボタン押下直後（サブモジュール群の `reload` 開始前）に起動画面を即時表示し（既存ウィンドウの前面化時は非表示）、`ModelEditWindow` の全 7 タブ 1 タブずつの段階 UI 構築・ウェイトバックアップ一覧読込・ポーズ修正レコード読込・ジョイント／選択同期の各フェーズを進捗通知して、表示完了時（および例外発生時の `finally`）に自動で閉じるよう組み込み（あわせて `ModelEditLogWindow` 内の重複メソッドも整理）。
+
+- **メインウィンドウ `Filter` 機能および連動ボーン検索の不具合修正**
+  - 対象：`Contents/scripts/siweighteditor_improve/editor/view_controller.py`、`Contents/scripts/siweighteditor_improve/editor/ui_builder.py`、`Contents/scripts/siweighteditor_improve/editor/weight_ops.py`
+  - 原因：
+    - `Focus` OFF 時（コンポーネント選択モード中）の早期リターンガードが、ビューポートの自動選択更新だけでなく `Filter` ボタン押下や `Show` / `Show All` / `Cycle` 等の明示ボタン操作までブロックしていた。
+    - `Highlite` ON で同一頂点の別セルをクリックした際や `Update Paused` 中に内部フラグ `hilite_flag = True` が残存し、直後の `Filter` クリックや次の頂点選択を 1 回無効化してボタンの表示状態と実テーブル状態を逆転させていた。
+    - `filter=True`（および `Search` 操作）実行時に現在の Maya シーン選択を再取得していたため、`Highlite` 単一セル選択後やジョイント選択中に `Filter` を押すと表示頂点が 1 頂点に潰れる・全消失する・`Show` 絞り込みがリセットされる問題があった。
+    - `filter=True` 時の `all_influences` 母集団リセットが `Filter` OFF 時のみに限定されており、また 0 ウェイト除外ループが `filter_weight_dict.items()` のみを走査していたため、複数メッシュ表示時の別メッシュ専属ボーン（未集計キー）や極小の浮動小数点丸め誤差（`1e-16` 等）が除外されなかった。
+    - `Keep Bone`（標準 ON）で記憶されたボーン列がセル選択解除後や明示的な `Filter` ON 切替時にも残り続け、0 ウェイト列が隠れないケースがあった。
+  - 修正内容：
+    - `Focus` OFF ガードおよび `hilite_flag` スキップを自動選択イベント時のみに限定し、さらに `_run_internal_selection()` を導入して実際に選択が変化し自動監視ジョブが稼働中のときのみ 1 回ガード（`evalDeferred` による自動クリア付き）するよう改善。
+    - `on_filter_button_clicked()` / `_refresh_column_filter()` を新設し、表示データ保持中の `Filter` 切替および `Search`（入力・`Refine`/`Add` 切替・クリア・`L<>R`・検索ダイアログ反映）では、表示頂点（`pre_current_vtx_dict`）・絞り込み範囲（`pre_show_dict`）・有効列の個別セル選択を維持したまま全ボーン母集団から列フィルタのみ再構築するよう統一。
+    - 0 ウェイト判定を `self.all_influences` 全体に対する走査（`filter_weight_dict.get(inf, 0.0) > 1e-12`）へ改め、別メッシュ専属の未集計ボーンと丸め誤差を確実に除外。
+    - `Keep Bone` の頂点切替時の列維持はそのまま保ちつつ、明示的に `Filter` ボタンを ON へ切り替えた際およびセル選択を解除した際は 0 ウェイトの記憶ボーンを整理するよう改善し、`precalculate_bake_weights()` でも `node_weight_dict` を常時最新値へ同期。
+
+- **Maya 2025 実機検証結果**
+  - Maya 2025（`mayapy.exe`）にて、ポーズモデル修正総合検証テスト（11 項目）、ツールボックス起動画面ライフサイクル＆リロード跨ぎ全 14 段階進捗通知テスト（2 項目）、およびメイン画面 `Filter` 動作・回帰テスト（`Focus` OFF / `hilite_flag` 残存・`Highlite` 単一セル＆ジョイント選択保持・複数メッシュ＆`Show` 絞り込み・`Keep Bone` 連携・`Search` 母集団復帰＆編集後即フィルタの全 6 シナリオ）を実行し、全項目 **PASS** を確認済み。

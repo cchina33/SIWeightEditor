@@ -75,7 +75,18 @@ class EditorViewControllerMixin(object):
             self.search_joint_list = []
         else:
             self.search_joint_list = [name for name in self.search_line.text().split(' ') if name != '']
-        self.get_set_skin_weight()
+        self._refresh_column_filter()
+
+    def on_filter_button_clicked(self):
+        """Filter ボタン切替時に現在の表示頂点を維持したまま列フィルタを再適用する。"""
+        self._refresh_column_filter(from_filter_button=True)
+
+    def _refresh_column_filter(self, from_filter_button=False):
+        """既に表示中の頂点データがあれば頂点構成を保ったままインフルエンス列のみ再構築する。"""
+        if getattr(self, 'pre_node_vtx_dict', None) and getattr(self, 'hl_nodes', None):
+            self.get_set_skin_weight(filter=True, from_filter_button=from_filter_button)
+        else:
+            self.get_set_skin_weight(cycle=True, from_filter_button=from_filter_button)
 
     def selection_has_polygon_target(self):
         selection = cmds.ls(sl=True, l=True) or []
@@ -233,7 +244,7 @@ class EditorViewControllerMixin(object):
         self.search_line.setText(new_text)
         self.search_line.blockSignals(False)
         self.search_joint_list = flipped_tokens
-        self.get_set_skin_weight()
+        self._refresh_column_filter()
 
     def get_influence_weight_stats(self):
         """現在表示中の頂点データからインフルエンスごとの最大ウェイト値と影響頂点数を集計する。"""
@@ -407,7 +418,7 @@ class EditorViewControllerMixin(object):
         self.search_line.setText(' '.join(tokens))
         self.search_line.blockSignals(False)
         self.search_joint_list = tokens
-        self.get_set_skin_weight()
+        self._refresh_column_filter()
         
     def append_joint_names_to_search(self, joint_names):
         debug_log('append_joint_names_to_search count={0}'.format(len(joint_names)))
@@ -421,14 +432,64 @@ class EditorViewControllerMixin(object):
         self.search_line.setText(' '.join(current_names))
         self.search_line.blockSignals(False)
         self.search_joint_list = current_names
-        self.get_set_skin_weight()
+        self._refresh_column_filter()
         
     def clear_search(self):
         self.search_line.blockSignals(True)
         self.search_line.setText('')
         self.search_line.blockSignals(False)
         self.search_joint_list = []
-        self.get_set_skin_weight()
+        self._refresh_column_filter()
+
+    def _capture_current_selected_cell_keys(self):
+        """テーブル再構築前の選択セルを (ノード名, 頂点ID, インフルエンス名) リストとして取得する。"""
+        keys = []
+        sel_items = getattr(self, 'selected_items', None) or []
+        vtx_row_dict = getattr(self, 'vtx_row_dict', None) or {}
+        all_infs = getattr(self, 'all_influences', None) or []
+        for idx in sel_items:
+            try:
+                row = idx.row()
+                col = idx.column()
+            except Exception:
+                continue
+            row_info = vtx_row_dict.get(row)
+            if row_info is None or not (0 <= col < len(all_infs)):
+                continue
+            keys.append((row_info[6], row_info[0], all_infs[col]))
+        return keys
+
+    def _restore_selected_cell_keys_on_view(self, cell_keys):
+        """列フィルタ再構築後に残っているセルの選択状態を復元する。"""
+        if not cell_keys or not hasattr(self, 'sel_model') or not hasattr(self, 'weight_model'):
+            return False
+        node_vid_to_row = {
+            (row_info[6], row_info[0]): row
+            for row, row_info in (getattr(self, 'vtx_row_dict', None) or {}).items()
+        }
+        inf_col_dict = getattr(self, 'inf_column_dict', None) or {}
+        selection = QItemSelection()
+        first_index = None
+        for node, vid, inf_name in cell_keys:
+            row = node_vid_to_row.get((node, vid))
+            col = inf_col_dict.get(inf_name)
+            if row is None or col is None:
+                continue
+            model_idx = self.weight_model.index(row, col)
+            if not model_idx.isValid():
+                continue
+            selection.select(model_idx, model_idx)
+            if first_index is None:
+                first_index = model_idx
+        if selection.isEmpty() or first_index is None:
+            return False
+        self._restoring_bone_selection = True
+        try:
+            self.sel_model.setCurrentIndex(first_index, QItemSelectionModel.NoUpdate)
+            self.sel_model.select(selection, QItemSelectionModel.ClearAndSelect)
+        finally:
+            self._restoring_bone_selection = False
+        return True
 
     def check_unlock(self):
         if not self.lock_but.isChecked():
@@ -444,53 +505,64 @@ class EditorViewControllerMixin(object):
     temp_vf_vtx_dict = {}
     node_vertex_dict_dict = {}#頂点とIDの対応辞書のノードごとの辞書
     pre_node_vtx_dict ={}
+    pre_show_dict = {}
     hilite_flag = False
     all_influences = []
     pre_current_vtx_dict = {}
     #@timer
     #@prof.profileFunction()
-    def get_set_skin_weight(self, node_vtx_dict={}, cycle=False, clear=False, filter=False, 
-                                        show_dict={}, show_all=False, show_bad=False, undo=False):
+    def get_set_skin_weight(self, node_vtx_dict=None, cycle=False, clear=False, filter=False, 
+                                        show_dict=None, show_all=False, show_bad=False, undo=False,
+                                        from_filter_button=False):
         if self.closed_flag:
             debug_log('get_set_skin_weight skip closed window')
             return
+        if node_vtx_dict is None:
+            node_vtx_dict = {}
+        if show_dict is None:
+            show_dict = {}
+        is_explicit_action = any([
+            bool(node_vtx_dict), cycle, clear, filter,
+            bool(show_dict), show_all, show_bad, undo, from_filter_button,
+        ])
         debug_log('get_set_skin_weight start flags node_vtx={0} cycle={1} clear={2} filter={3} show_dict={4} show_all={5} show_bad={6} undo={7}'.format(
             bool(node_vtx_dict), cycle, clear, filter, bool(show_dict), show_all, show_bad, undo))
-        if not any([node_vtx_dict, cycle, clear, filter, show_dict, show_all, show_bad, undo]):
+        if not is_explicit_action:
             if not self.selection_has_polygon_target():
                 debug_log('get_set_skin_weight skip non polygon selection')
                 return
         self.reset_message()#メッセージ初期化
-        '''機能上整合性とれなくなるのでオミット
-        #選択変更時に何も選択されてなかったら表示キープ
-        if self.no_sel_lock_but.isChecked():
-            if not cmds.ls(sl=True, l=True) and not filter and not clear and not cycle and self.pre_hl_nodes:
-                if not show_bad:
-                    return
-                else:
-                    node_vtx_dict = self.pre_node_vtx_dict
-                    self.hl_nodes = self.pre_hl_nodes
-        '''
         try:
-            if not undo and cmds.selectMode(q=True, co=True) and not self.focus_but.isChecked():
-                debug_log('get_set_skin_weight return component mode focus off')
-                return
+            is_comp_mode = cmds.selectMode(q=True, co=True)
         except Exception as e:
-            #print('{}'.format(e))
-            #print('UI Allready Closed :')
             debug_log('get_set_skin_weight return selectMode exception {0}'.format(e))
+            return
+        if not is_explicit_action and is_comp_mode and not self.focus_but.isChecked():
+            debug_log('get_set_skin_weight return component mode focus off')
             return
         if self.hilite_flag:
             self.hilite_flag = False
-            debug_log('get_set_skin_weight return hilite_flag')
-            return
-            
+            if not is_explicit_action:
+                debug_log('get_set_skin_weight return hilite_flag')
+                return
+
+        reuse_cached_view = bool(
+            filter
+            and getattr(self, 'pre_node_vtx_dict', None)
+            and getattr(self, 'hl_nodes', None)
+            and getattr(self, 'store_skin_weight', None) is not None
+            and hasattr(self.store_skin_weight, 'all_influences')
+        )
+        prev_selected_cell_keys = self._capture_current_selected_cell_keys() if reuse_cached_view else []
+        had_cell_selection_before_filter = bool(prev_selected_cell_keys)
+
         self.node_vtx_dict = node_vtx_dict
         
         self.counter.reset()
         self.it_counter.reset()
         
-        self.original_selection = cmds.ls(sl=True, l=True)#ハイライトの時にまとめて選択する元の選択
+        if not reuse_cached_view and not undo:
+            self.original_selection = cmds.ls(sl=True, l=True)#ハイライトの時にまとめて選択する元の選択
         self.show_dict = show_dict
         
         # クリアボタン押されたときは全部初期化
@@ -498,17 +570,19 @@ class EditorViewControllerMixin(object):
             self.last_selected_influences = []
             self.hl_nodes = []
             self.node_vtx_dict = {}
+            self.pre_node_vtx_dict = {}
+            self.pre_current_vtx_dict = {}
             self.show_dict = defaultdict(lambda : [])
             self.show_dict['clear'] = []#クリア用に初期値を与えたデフォルトディクトを作る
+            self.pre_show_dict = self.show_dict
             
-        #インフルエンスフィルター更新の時は頂点変更しない
-        elif filter:
-            self.node_vtx_dict = {}
-            if self.pre_node_vtx_dict:
-                self.node_vtx_dict = self.pre_node_vtx_dict
-            #フィルター解除されたら全インフルエンス情報をもとに戻す
-            if not self.filter_but.isChecked():
-                self.all_influences = copy.copy(self.store_skin_weight.all_influences)
+        # インフルエンスフィルター・検索更新の時は表示中の頂点集合と絞り込み状態を維持する
+        elif reuse_cached_view:
+            self.node_vtx_dict = self.pre_node_vtx_dict
+            if not self.show_dict:
+                self.show_dict = self.pre_show_dict if getattr(self, 'pre_show_dict', None) else self.store_skin_weight.show_dict
+            # Filter ON/OFF いずれの再評価でも常に全バインドインフルエンス母集団から再フィルタする
+            self.all_influences = copy.copy(self.store_skin_weight.all_influences)
                 
         #ロックボタンが押されているときの挙動
         elif self.lock_but.isChecked()  and self.pre_hl_nodes and not cycle and not show_bad:
@@ -525,7 +599,7 @@ class EditorViewControllerMixin(object):
         self.counter.count(string='get mesh vtx :')
         
         #頂点ID、ウェイト、インフルエンスを格納したインスタンスから各種データをとりだしておく
-        if not self.node_vtx_dict:
+        if not self.node_vtx_dict and not clear:
             debug_log('get_set_skin_weight before run_store')
             self.store_skin_weight.run_store()
             debug_log('get_set_skin_weight after run_store meshes={0} influences={1}'.format(
@@ -543,6 +617,7 @@ class EditorViewControllerMixin(object):
 
         if not self.show_dict:
             self.show_dict = self.store_skin_weight.show_dict
+        self.pre_show_dict = self.show_dict
         
         self.pre_node_vtx_dict = self.node_vtx_dict#選択状態を保持するために前回分を取っておく
                     
@@ -605,7 +680,7 @@ class EditorViewControllerMixin(object):
             
             if show_all:#全照会するときはノード全体のIDリストを取りに行く
                 current_vtx = self.node_vtx_dict[node]
-            elif undo:
+            elif undo or reuse_cached_view:
                 current_vtx = self.pre_current_vtx_dict.get(node, [])
             else:#通常取得
                 #選択ノード数が多いとここがめっちゃ重い※重さ解消済み
@@ -672,7 +747,7 @@ class EditorViewControllerMixin(object):
                 if self.filter_but.isChecked():
                     rot_weight_list = map(list, zip(*sel_weight_list))
                     for j, inf_weight in enumerate(rot_weight_list):
-                        inf_weight_sum = sum(inf_weight)
+                        inf_weight_sum = sum(abs(w) for w in inf_weight)
                         self.filter_weight_dict[influences[j]] += inf_weight_sum
                         
             #self.it_counter.count(string='020 :')
@@ -681,6 +756,15 @@ class EditorViewControllerMixin(object):
         
         self.counter.count('adjust weight data :')
         
+        # 明示的に Filter ボタンを ON へ切り替えたときは、現在ウェイトが 0 の記憶ボーンを整理して 0 ウェイト列が隠れるようにする
+        if from_filter_button and self.filter_but.isChecked():
+            prev_kept = getattr(self, 'last_selected_influences', None) or []
+            if prev_kept:
+                self.last_selected_influences = [
+                    inf for inf in prev_kept
+                    if self.filter_weight_dict.get(inf, 0.0) > 1e-12
+                ]
+
         # Keep Bone が有効なら記憶中のボーンがバインド済みである限り列候補へ残す
         keep_bone_enabled = hasattr(self, 'keep_bone_but') and self.keep_bone_but.isChecked()
         kept_inf_set = set(getattr(self, 'last_selected_influences', [])) if keep_bone_enabled else set()
@@ -693,18 +777,21 @@ class EditorViewControllerMixin(object):
                     self.all_influences.append(inf)
             self.all_influences.sort()
 
-        # 表示中のインフルエンスの合計が0ならフィルターする（記憶中のボーンは維持する）
+        # 表示中のインフルエンスの合計が0ならフィルターする（別メッシュ専属の未集計ボーンや丸め誤差も除外する）
         if self.filter_but.isChecked():
-            for inf, value in self.filter_weight_dict.items():
-                if inf in self.all_influences:
-                    if inf in kept_inf_set:
-                        continue
-                    # フィルター対象でも Add 検索条件に一致する場合は表示を残す
-                    if self.search_joint_list and self.search_but_group.checkedId() == 1:
-                        if self._match_influence_search(inf, self.search_joint_list, require_positive=True):
-                            continue
-                    if value == 0.0:
-                        self.all_influences.remove(inf)
+            use_add_search = bool(self.search_joint_list and self.search_but_group.checkedId() == 1)
+            filtered_influences = []
+            for inf in self.all_influences:
+                if inf in kept_inf_set:
+                    filtered_influences.append(inf)
+                    continue
+                # フィルター対象でも Add 検索条件に一致する場合は表示を残す
+                if use_add_search and self._match_influence_search(inf, self.search_joint_list, require_positive=True):
+                    filtered_influences.append(inf)
+                    continue
+                if self.filter_weight_dict.get(inf, 0.0) > 1e-12:
+                    filtered_influences.append(inf)
+            self.all_influences = filtered_influences
                         
         # サーチ文字リストがあれば拡張クエリでフィルタする（Refine モード）
         if self.search_joint_list and self.search_but_group.checkedId() == 0:
@@ -806,7 +893,12 @@ class EditorViewControllerMixin(object):
         self.counter.lap_print(print_flag=state.COUNTER_PRINT, window=self)
         #self.it_counter.integration_print(print_flag=state.COUNTER_PRINT, window=self)
         debug_log('get_set_skin_weight end rows={0} influences={1}'.format(len(self._data), len(self.all_influences)))
-        restored_sel = self.restore_kept_bone_selection()
+        if reuse_cached_view and had_cell_selection_before_filter:
+            restored_sel = self._restore_selected_cell_keys_on_view(prev_selected_cell_keys)
+        elif reuse_cached_view and from_filter_button:
+            restored_sel = False
+        else:
+            restored_sel = self.restore_kept_bone_selection()
         self.update_quick_bind_button()
         if not restored_sel:
             if hasattr(self, 'joint_hl_but') and self.joint_hl_but.isChecked():
@@ -819,6 +911,32 @@ class EditorViewControllerMixin(object):
         self.update_bone_picker_window()
         
         
+    def _clear_hilite_flag(self):
+        """遅延イベント処理後に残存した内部選択ガードフラグを安全に解除する。"""
+        self.hilite_flag = False
+
+    def _run_internal_selection(self, select_fn):
+        """内部の cmds.select 実行時、選択が実際に変化し自動更新ジョブが稼働中の場合のみ 1 回ガードする。"""
+        before_sel = cmds.ls(sl=True, l=True) or []
+        self.hilite_flag = True
+        try:
+            select_fn()
+        finally:
+            after_sel = cmds.ls(sl=True, l=True) or []
+            is_batch = False
+            try:
+                is_batch = bool(cmds.about(batch=True))
+            except Exception:
+                is_batch = False
+            job_active = bool(getattr(self, 'scriptjob', True)) and bool(getattr(self, 'select_job_id', None))
+            if is_batch or (not job_active) or (before_sel == after_sel):
+                self.hilite_flag = False
+            else:
+                try:
+                    cmds.evalDeferred(self._clear_hilite_flag, lowestPriority=True)
+                except Exception:
+                    self.hilite_flag = False
+
     #セルの選択変更があった場合に現在の選択セルを格納する
     #@timer
     #@prof.profileFunction()
@@ -830,19 +948,17 @@ class EditorViewControllerMixin(object):
             
         self.reset_message()#メッセージ初期化
         if self.pre_tool:
-            self.hilite_flag = True#get_setしないためのフラグ
-            #print('hl nodes :', self.hl_nodes)
-            if self.pre_comp_mode:
-                cmds.selectMode(co=True)
-                #cmds.hilite(self.hl_nodes, r=True)
-            else:
-                cmds.selectMode(o=True)
-            if self.pre_tool:
-                cmds.setToolTo(self.pre_tool)
-            #print('header selection :', self.header_selection)
-            if self.header_selection:
-                cmds.hilite(self.hl_nodes, r=True)
-                cmds.select(self.header_selection, r=True)
+            def _restore_from_header_sel():
+                if self.pre_comp_mode:
+                    cmds.selectMode(co=True)
+                else:
+                    cmds.selectMode(o=True)
+                if self.pre_tool:
+                    cmds.setToolTo(self.pre_tool)
+                if self.header_selection:
+                    cmds.hilite(self.hl_nodes, r=True)
+                    cmds.select(self.header_selection, r=True)
+            self._run_internal_selection(_restore_from_header_sel)
             self.pre_tool = None
             self.header_selection = None
         self.select_change_flag = True
@@ -853,6 +969,9 @@ class EditorViewControllerMixin(object):
         #self.selected_items =  []
         
         if not self.selected_items:
+            if not getattr(self, '_restoring_bone_selection', False):
+                self.last_selected_influences = []
+                self.update_quick_bind_button()
             self._set_slider_and_spinbox_silent(0.0)
         else:
             # 選択されたボーン列を記憶し、次の頂点選択時にも引き継げるようにする
@@ -922,18 +1041,19 @@ class EditorViewControllerMixin(object):
                 if pre_node is not None and vtx_connection:
                     vertices.append('{0}.vtx[{1}:{2}]'.format(pre_node, vtx_connection[0], vtx_connection[-1]))
 
-            self.hilite_flag = True
             self.counter.count(string='get cell vtx :')
 
             orig_sel = self.original_selection or []
-            if not vertices:
-                if orig_sel:
-                    cmds.select(orig_sel, r=True)
-            else:
-                if cmds.selectMode(q=True, o=True):
-                    cmds.select(vertices + orig_sel, r=True)
+            def _do_hilite_select():
+                if not vertices:
+                    if orig_sel:
+                        cmds.select(orig_sel, r=True)
                 else:
-                    cmds.select(vertices, r=True)
+                    if cmds.selectMode(q=True, o=True):
+                        cmds.select(vertices + orig_sel, r=True)
+                    else:
+                        cmds.select(vertices, r=True)
+            self._run_internal_selection(_do_hilite_select)
 
             self.counter.count(string='select vtx :')
             self.counter.lap_print(print_flag=state.COUNTER_PRINT)
@@ -942,10 +1062,11 @@ class EditorViewControllerMixin(object):
     def reset_hilite(self, force_reset=False):
         with qt.suspend_undo():
             if not self.highlite_but.isChecked() or force_reset:
-                self.hilite_flag = True
-                cmds.select(cl=True)
-                if self.original_selection:
-                    cmds.select(self.original_selection, r=True)
+                def _do_reset_select():
+                    cmds.select(cl=True)
+                    if self.original_selection:
+                        cmds.select(self.original_selection, r=True)
+                self._run_internal_selection(_do_reset_select)
             else:
                 self.cell_changed(self.selected_items, None)
             
@@ -1163,16 +1284,50 @@ class EditorViewControllerMixin(object):
             except Exception:
                 self.model_edit_window = None
 
+        splash = None
+        try:
+            splash_cls = getattr(model_edit_window, 'ToolboxStartupSplash', None)
+            if splash_cls is not None:
+                splash = splash_cls(parent=self)
+                splash.open_splash(
+                    lang.Lang(
+                        en='Loading toolbox modules...',
+                        ja=u'モジュールを読み込み中...',
+                    ).output()
+                )
+                splash.update_step(0.08)
+        except Exception:
+            splash = None
+
         try:
             try:
-                from importlib import reload as _reload
-            except ImportError:
-                from imp import reload as _reload
-            _reload(model_edit_window)
-        except Exception:
-            pass
+                try:
+                    from importlib import reload as _reload
+                except ImportError:
+                    from imp import reload as _reload
+                _reload(model_edit_window)
+            except Exception:
+                pass
 
-        self.model_edit_window = model_edit_window.show_model_edit_window(editor_window=self)
+            if splash is not None:
+                splash.update_step(
+                    0.18,
+                    lang.Lang(
+                        en='Initializing toolbox window...',
+                        ja=u'ウィンドウを準備中...',
+                    ).output(),
+                )
+
+            self.model_edit_window = model_edit_window.show_model_edit_window(
+                editor_window=self,
+                startup_splash=splash,
+            )
+        finally:
+            if splash is not None:
+                try:
+                    splash.finish_and_close()
+                except Exception:
+                    pass
 
     def toggle_keep_bone(self):
         """Keep Bone の ON/OFF 切替時に記憶状態と表示を更新する。"""
@@ -1340,10 +1495,11 @@ class EditorViewControllerMixin(object):
             self.pre_tool = cmds.currentCtx()  # ツールを復旧するために取得
             self.header_selection = list(self.original_selection) if self.original_selection else []
             self.pre_comp_mode = cmds.selectMode(q=True, co=True)
-            self.hilite_flag = True  # get_set しないためのフラグ
-            cmds.select(influence)
-            if self.target_tool_list[self.joint_tool]:
-                cmds.setToolTo(self.target_tool_list[self.joint_tool])
+            def _do_inf_select():
+                cmds.select(influence)
+                if self.target_tool_list[self.joint_tool]:
+                    cmds.setToolTo(self.target_tool_list[self.joint_tool])
+            self._run_internal_selection(_do_inf_select)
 
     def pop_header_bone_menu(self, column):
         """ボーン名ヘッダーの Shift / Ctrl 右クリック時にボーン名コピー・選択メニューを表示する。"""

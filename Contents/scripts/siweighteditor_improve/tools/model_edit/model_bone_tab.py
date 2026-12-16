@@ -13,6 +13,7 @@ from ... import lang
 from ... import qt
 from ...qt import *
 from .. import rig_cleanup_helper
+from . import backface_window
 from . import combine_window
 from . import core
 from . import progress_dialog
@@ -30,6 +31,8 @@ from .core import (
     _resolve_target_mesh_for_record,
     _save_last_seed_joints,
     apply_maya_symmetry_setting,
+    archive_json_files_to_old,
+    backup_json_files_to_timestamp_dir,
     clear_weights_modified,
     delete_memory_record,
     export_mesh_skin_json,
@@ -56,10 +59,21 @@ class ModelBoneTabMixin(object):
     """モデル / ボーン修正タブの UI 構築とイベント処理を提供する Mixin。"""
 
     def _build_model_bone_tab(self):
-        tab = QWidget(self)
+        outer = QWidget(self)
+        outer_layout = QVBoxLayout(outer)
+        outer_layout.setContentsMargins(0, 0, 0, 0)
+        outer_layout.setSpacing(0)
+
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+
+        tab = QWidget(scroll)
         layout = QVBoxLayout(tab)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(8)
+        scroll.setWidget(tab)
+        outer_layout.addWidget(scroll)
 
         guide_label = QLabel(
             lang.Lang(
@@ -304,6 +318,7 @@ class ModelBoneTabMixin(object):
         self.record_table.setAlternatingRowColors(True)
         self.record_table.verticalHeader().setVisible(False)
         self.record_table.verticalHeader().setDefaultSectionSize(22)
+        self.record_table.setMinimumHeight(140)
 
         header = self.record_table.horizontalHeader()
         resize_fn = getattr(header, "setSectionResizeMode", None) or getattr(header, "setResizeMode")
@@ -332,11 +347,36 @@ class ModelBoneTabMixin(object):
         list_btn_row.addWidget(self.open_folder_but)
 
         list_btn_row.addStretch(1)
-
-        self.delete_record_but = QPushButton(lang.Lang(en="Delete JSON", ja=u"選択 JSON 削除").output())
-        self.delete_record_but.clicked.connect(self.delete_selected_record)
-        list_btn_row.addWidget(self.delete_record_but)
         list_layout.addLayout(list_btn_row)
+
+        # JSON 退避（_old 移動）および日時バックアップ（_backups）ボタン行
+        archive_btn_row = QHBoxLayout()
+        archive_btn_row.setSpacing(6)
+
+        self.archive_record_but = QPushButton(
+            lang.Lang(en="Move Selected JSON to _old", ja=u"選択 JSON を _old へ移動").output()
+        )
+        self.archive_record_but.setToolTip(
+            lang.Lang(
+                en="Safely moves the selected JSON file(s) into the '_old' folder (creates '_old' if missing) and refreshes the list.",
+                ja=u"一覧で選択しているメッシュの JSON ファイルを _old フォルダへ移動し（無ければ自動作成）、一覧を更新します。",
+            ).output()
+        )
+        self.archive_record_but.clicked.connect(self.archive_selected_records_to_old)
+        archive_btn_row.addWidget(self.archive_record_but, 1)
+
+        self.backup_records_but = QPushButton(
+            lang.Lang(en="Backup All JSON (_backups)", ja=u"JSON バックアップ (_backups)").output()
+        )
+        self.backup_records_but.setToolTip(
+            lang.Lang(
+                en="Creates a timestamped folder inside '_backups' and copies all weight JSON files safely.",
+                ja=u"_backups 内に現在日時名のフォルダを自動作成し、保存フォルダ内の全ウェイト JSON をコピー保存します。",
+            ).output()
+        )
+        self.backup_records_but.clicked.connect(self.backup_all_json_records)
+        archive_btn_row.addWidget(self.backup_records_but, 1)
+        list_layout.addLayout(archive_btn_row)
 
         # 修正中メッシュの結合＋統合 JSON 作成ボタン（ステップ 1 実行後のみ有効）
         self.open_combine_but = QPushButton(
@@ -421,7 +461,33 @@ class ModelBoneTabMixin(object):
         step2_layout.addLayout(finish_btn_row)
 
         layout.addWidget(step2_box)
-        return tab
+
+        # おまけ機能（補助ツール）
+        bonus_box = QGroupBox(
+            lang.Lang(en="Bonus Tools", ja=u"おまけ機能（補助ツール）").output()
+        )
+        bonus_layout = QHBoxLayout(bonus_box)
+        bonus_layout.setContentsMargins(8, 6, 8, 6)
+        bonus_layout.setSpacing(6)
+
+        self.open_backface_but = QPushButton(
+            lang.Lang(
+                en="Create Backface Mesh (Preserve UV / Inner Offset)...",
+                ja=u"裏面メッシュ作成（UV 維持・内側オフセット）...",
+            ).output()
+        )
+        self.open_backface_but.setMinimumHeight(26)
+        self.open_backface_but.setToolTip(
+            lang.Lang(
+                en="Create a backface mesh from selected mesh or faces with reversed normals and live inward offset without breaking UVs.",
+                ja=u"選択メッシュまたは選択フェースから、元メッシュと UV を壊さずに法線反転＋内側オフセットした裏面メッシュを作成します。",
+            ).output()
+        )
+        self.open_backface_but.clicked.connect(self.open_backface_mesh_window)
+        bonus_layout.addWidget(self.open_backface_but)
+        layout.addWidget(bonus_box)
+
+        return outer
 
     def open_json_folder(self):
         """JSON バックアップ保存先フォルダをエクスプローラーで開く。"""
@@ -532,6 +598,19 @@ class ModelBoneTabMixin(object):
                     if is_reused
                     else data.get("mesh_short", fname)
                 )
+                # 復元済でも現在シーンの対象メッシュが未バインド状態なら自動で修正中へ戻す
+                if rec_status != "editing":
+                    resolved_mesh = _resolve_target_mesh_for_record(
+                        {"mesh_long": rec_mesh_long, "mesh_short": rec_mesh_short}
+                    )
+                    if resolved_mesh and cmds.objExists(resolved_mesh) and _get_skin_cluster(resolved_mesh) is None:
+                        rec_status = "editing"
+                        try:
+                            data["status"] = "editing"
+                            with open(full_path, "w") as wfp:
+                                json.dump(data, wfp)
+                        except Exception:
+                            pass
                 records.append({
                     "path": full_path,
                     "is_memory": False,
@@ -805,6 +884,12 @@ class ModelBoneTabMixin(object):
 
         self.combine_window = combine_window.CombineModelEditWindow(self)
         self.combine_window.show()
+
+    def open_backface_mesh_window(self):
+        """おまけ機能：UV 維持型の裏面メッシュ作成ウィンドウを開く。"""
+        win = backface_window.show(owner_window=self)
+        self.backface_window = win
+        return win
 
     def select_all_editing_records(self):
         """一覧の中から「修正中」ステータスのバックアップをすべて選択する。"""
@@ -1622,30 +1707,96 @@ class ModelBoneTabMixin(object):
                 error=True,
             )
 
-    def delete_selected_record(self):
-        """一覧で選択中のバックアップ（JSON ファイルまたはメモリ保持データ）を削除する。"""
+    def archive_selected_records_to_old(self):
+        """一覧で選択中のディスク JSON ファイルを _old フォルダへ移動し一覧を更新する。"""
         recs = self._get_selected_records()
         if not recs:
-            return
-        deleted = 0
-        try:
-            for rec in recs:
-                rec_path = rec["path"]
-                unmark_reused_json_editing(rec_path)
-                if is_memory_record_path(rec_path):
-                    if delete_memory_record(rec_path):
-                        deleted += 1
-                elif os.path.exists(rec_path):
-                    os.remove(rec_path)
-                    deleted += 1
-            self.reload_record_list()
             self._set_status(
-                lang.Lang(en="Deleted {0} backup(s).", ja=u"バックアップを {0} 件削除しました。").output().format(deleted),
-                error=False,
+                lang.Lang(
+                    en="Select one or more JSON backup entries from the list to move to '_old'.",
+                    ja=u"_old へ移動するバックアップを一覧から選択してください。",
+                ).output(),
+                error=True,
             )
+            return
+
+        disk_paths = []
+        mem_skipped = 0
+        for rec in recs:
+            rec_path = rec.get("path") or ""
+            if is_memory_record_path(rec_path):
+                mem_skipped += 1
+                continue
+            unmark_reused_json_editing(rec_path)
+            if os.path.isfile(rec_path):
+                disk_paths.append(rec_path)
+
+        if not disk_paths:
+            self._set_status(
+                lang.Lang(
+                    en="No disk JSON files found in selection (RAM-only records cannot be moved to '_old').",
+                    ja=u"移動対象のディスク JSON がありません（RAM 保持レコードは _old 移動対象外です）。",
+                ).output(),
+                error=True,
+            )
+            return
+
+        try:
+            moved = archive_json_files_to_old(disk_paths)
+            self.reload_record_list()
+            self._update_memory_only_checkbox_state()
+            msg = lang.Lang(
+                en="Moved {0} JSON file(s) to '_old'.",
+                ja=u"選択した JSON {0} 件を _old フォルダへ移動しました。",
+            ).output().format(len(moved))
+            if mem_skipped > 0:
+                msg += lang.Lang(
+                    en=" (Skipped {0} RAM record(s))",
+                    ja=u"（RAM 保持 {0} 件はスキップ）",
+                ).output().format(mem_skipped)
+            detail = "\n".join(
+                "{0} -> {1}".format(os.path.basename(src), dst) for src, dst in moved
+            )
+            self._set_status(msg, error=False, detail=detail)
         except Exception as exc:
             self._set_status(
-                lang.Lang(en="Delete error: {0}", ja=u"削除エラー: {0}").output().format(exc),
+                lang.Lang(
+                    en="Move to _old error: {0}",
+                    ja=u"_old への移動エラー: {0}",
+                ).output().format(exc),
+                error=True,
+            )
+
+    def backup_all_json_records(self):
+        """保存フォルダ内の全ウェイト JSON を _backups/<現在日時> フォルダへコピー保存する。"""
+        try:
+            res = backup_json_files_to_timestamp_dir()
+            copied = res.get("copied") or []
+            backup_dir = res.get("backup_dir")
+            if not copied or not backup_dir:
+                self._set_status(
+                    lang.Lang(
+                        en="No disk JSON files found to back up.",
+                        ja=u"バックアップ対象となる保存済み JSON ファイルがありません。",
+                    ).output(),
+                    error=True,
+                )
+                return
+
+            folder_name = os.path.basename(backup_dir)
+            msg = lang.Lang(
+                en="Backed up {0} JSON file(s) to '_backups/{1}'.",
+                ja=u"JSON {0} 件を _backups/{1} へバックアップしました。",
+            ).output().format(len(copied), folder_name)
+            detail_lines = [
+                lang.Lang(en="Backup Folder: {0}", ja=u"バックアップ先: {0}").output().format(backup_dir)
+            ]
+            for _src, dst in copied:
+                detail_lines.append("  " + os.path.basename(dst))
+            self._set_status(msg, error=False, detail="\n".join(detail_lines))
+        except Exception as exc:
+            self._set_status(
+                lang.Lang(en="Backup error: {0}", ja=u"バックアップエラー: {0}").output().format(exc),
                 error=True,
             )
 
@@ -1843,6 +1994,9 @@ class ModelBoneTabMixin(object):
                                 max_moved_joints = max(max_moved_joints, int(result.get("moved_joints", 0)))
 
                                 m_tag = u"Idx" if result["method"] == "index" else u"Surf"
+                                fb_reason = result.get("auto_fallback_reason")
+                                if fb_reason:
+                                    m_tag += u"(Auto->Surf)"
                                 summaries.append(
                                     "{0} ({1}->{2} / {3})".format(
                                         short_name,

@@ -106,7 +106,7 @@ class EditorUIBuilderMixin(object):
         self.focus_but.clicked.connect(self._save_ui_prefs_now)
         self.highlite_but.clicked.connect(self.reset_hilite)
         self.highlite_but.clicked.connect(self._save_ui_prefs_now)
-        self.filter_but.clicked.connect(lambda : self.get_set_skin_weight(filter=True))
+        self.filter_but.clicked.connect(self.on_filter_button_clicked)
         self.filter_but.clicked.connect(self._save_ui_prefs_now)
         show_layout.addWidget(self.show_but)
         show_layout.addWidget(self.show_all_but)
@@ -1108,7 +1108,7 @@ class EditorUIBuilderMixin(object):
         if self.search_mode < 0:
             self.search_mode = 0
         self.search_but_group.button(self.search_mode).setChecked(True)
-        self.search_but_group.buttonClicked.connect(lambda : self.get_set_skin_weight())
+        self.search_but_group.buttonClicked.connect(lambda *args: self._refresh_column_filter())
         seach_layout.addWidget(self.refine_but)
         seach_layout.addWidget(self.search_add_but)
         

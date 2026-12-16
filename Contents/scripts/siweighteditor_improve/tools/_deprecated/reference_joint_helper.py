@@ -12,12 +12,12 @@ import maya.api.OpenMaya as om2
 import maya.api.OpenMayaAnim as oma2
 import maya.api.OpenMayaRender as omr
 
-from .. import common
-from .. import lang
-from .. import qt
-from ..qt import *
-from . import bone_picker_window
-from . import rig_cleanup_helper
+from ... import common
+from ... import lang
+from ... import qt
+from ...qt import *
+from .. import bone_picker_window
+from .. import rig_cleanup_helper
 
 
 REF_SESSION_SUBDIR = "_ref_joint_sessions"
@@ -1038,7 +1038,7 @@ def _rebind_and_apply_remapped_weights(
     clean_orphaned_bind_pose=True,
 ):
     """構造変更・リネーム・削除移譲を反映してスキンクラスタを再バインドし、ウェイトを綺麗に復元する。"""
-    from . import model_edit_window
+    from .. import model_edit_window
 
     if not cmds.objExists(mesh_long):
         raise RuntimeError("Target mesh does not exist: {0}".format(mesh_long))
@@ -1195,7 +1195,7 @@ def execute_reference_joint_overwrite(
     include_added_in_skin=True,
 ):
     """JSON 退避 → バインド解除 → 構造追加/削除 → Local Rotation Axis 上書き → リネーム → ウェイト再適用を実行する。"""
-    from . import model_edit_window
+    from .. import model_edit_window
 
     current_rows = mapping_data.get("current_rows") or []
     extra_ref_rows = mapping_data.get("extra_ref_rows") or []

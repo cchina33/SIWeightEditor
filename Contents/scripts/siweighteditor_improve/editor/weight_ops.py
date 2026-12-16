@@ -1643,11 +1643,13 @@ class EditorWeightOpsMixin(object):
                 pre_node = node
                 pre_row_inf_id_list = row_inf_id_list
 
-            # テーブルモデルが参照している行リストへ最終値を同期する
+            # テーブルモデルが参照している行リストおよびキャッシュ辞書へ最終値を同期する
             if norm_flag or force_norm_flag or round_digit is not None or move_weight:
                 weight_list = self.vtx_weight_dict[vtx_name]
                 for i, w in enumerate(new_weight):
                     weight_list[i] = w
+            if bake_weight_flag and node in self.node_weight_dict and 0 <= vtx < len(self.node_weight_dict[node]):
+                self.node_weight_dict[node][vtx] = list(new_weight)
 
             # 表示切替のためにテーブルの不正ウェイトセットを更新する
             after_weight_sum = round(sum(new_weight), 10)

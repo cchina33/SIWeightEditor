@@ -251,3 +251,183 @@ class ModelEditProgressDialog(QDialog):
     def __exit__(self, exc_type, exc_val, exc_tb):
         self.finish_and_close()
         return False
+
+
+class ToolboxStartupSplash(QDialog):
+    """リグ＆モデル ツールボックス起動時に読み込み状況を段階表示し自動クローズする起動画面。"""
+
+    def __init__(self, parent=None, title=None):
+        host_parent = parent if parent is not None else qt.get_maya_window()
+        super(ToolboxStartupSplash, self).__init__(host_parent)
+        self._owner_widget = parent
+        self._last_ratio = 0.0
+        self._closed = False
+
+        disp_title = title or lang.Lang(
+            en="Rig & Model Toolbox",
+            ja=u"リグ＆モデル ツールボックス",
+        ).output()
+
+        self.setWindowTitle(disp_title)
+        self.setObjectName("SIWeightEditorImproveToolboxStartupSplash")
+        self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
+        self.setWindowModality(Qt.NonModal)
+        self.setFixedWidth(430)
+        self.setAttribute(Qt.WA_DeleteOnClose, True)
+
+        self._init_ui(disp_title)
+
+    def _init_ui(self, disp_title):
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        card = QFrame(self)
+        card.setObjectName("SIWEToolboxSplashCard")
+        card.setStyleSheet(
+            "QFrame#SIWEToolboxSplashCard {"
+            "  background-color: #1f232a;"
+            "  border: 1px solid #4b8fe2;"
+            "  border-radius: 5px;"
+            "}"
+        )
+        outer.addWidget(card)
+
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(18, 14, 18, 14)
+        layout.setSpacing(8)
+
+        top_row = QHBoxLayout()
+        top_row.setContentsMargins(0, 0, 0, 0)
+        top_row.setSpacing(8)
+
+        self.title_label = QLabel(disp_title, card)
+        self.title_label.setStyleSheet("font-weight: bold; font-size: 14px; color: #eef3fa; border: none;")
+        top_row.addWidget(self.title_label, 1)
+
+        self.brand_label = QLabel("SIWeightEditor Improve", card)
+        self.brand_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.brand_label.setStyleSheet("font-size: 11px; color: #8cb8f6; font-weight: bold; border: none;")
+        top_row.addWidget(self.brand_label, 0)
+        layout.addLayout(top_row)
+
+        status_row = QHBoxLayout()
+        status_row.setContentsMargins(0, 0, 0, 0)
+        status_row.setSpacing(8)
+
+        self.step_label = QLabel(
+            lang.Lang(en="Starting up...", ja=u"起動準備中...").output(),
+            card,
+        )
+        self.step_label.setStyleSheet("font-size: 12px; color: #cad3df; border: none;")
+        status_row.addWidget(self.step_label, 1)
+
+        self.pct_label = QLabel("0%", card)
+        self.pct_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.pct_label.setStyleSheet("font-size: 12px; font-weight: bold; color: #a9d1ff; border: none;")
+        status_row.addWidget(self.pct_label, 0)
+        layout.addLayout(status_row)
+
+        self.progress_bar = QProgressBar(card)
+        self.progress_bar.setRange(0, 1000)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setFixedHeight(8)
+        self.progress_bar.setStyleSheet(
+            "QProgressBar {"
+            "  border: 1px solid #3c4656;"
+            "  border-radius: 3px;"
+            "  background-color: #15181d;"
+            "}"
+            "QProgressBar::chunk {"
+            "  background-color: #4b8fe2;"
+            "  border-radius: 2px;"
+            "}"
+        )
+        layout.addWidget(self.progress_bar)
+        self.adjustSize()
+
+    def _center_on_parent(self):
+        ref_widget = self._owner_widget if self._owner_widget is not None else qt.get_maya_window()
+        if ref_widget is None:
+            return
+        try:
+            ref_geo = ref_widget.frameGeometry()
+            if ref_geo.isValid() and ref_geo.width() > 0 and ref_geo.height() > 0:
+                my_geo = self.frameGeometry()
+                my_geo.moveCenter(ref_geo.center())
+                self.move(my_geo.topLeft())
+        except Exception:
+            pass
+
+    def showEvent(self, event):
+        super(ToolboxStartupSplash, self).showEvent(event)
+        try:
+            qt.attach_maya_window_owner(self)
+        except Exception:
+            pass
+        self._center_on_parent()
+
+    def _pump_events(self):
+        app = QApplication.instance()
+        if app is not None:
+            try:
+                app.processEvents(QEventLoop.ExcludeUserInputEvents)
+            except Exception:
+                try:
+                    app.processEvents()
+                except Exception:
+                    pass
+
+    def open_splash(self, initial_message=None):
+        """起動画面を表示して初回描画を即座に反映する。"""
+        if self._closed:
+            return self
+        if initial_message:
+            self.step_label.setText(str(initial_message))
+        self.show()
+        self.raise_()
+        self._pump_events()
+        return self
+
+    def update_step(self, ratio, message=""):
+        """進捗率（0.0〜1.0）と現在の読み込みステップ文言を更新して再描画する。"""
+        if self._closed:
+            return
+        clamped = max(0.0, min(1.0, float(ratio)))
+        if clamped < self._last_ratio:
+            clamped = self._last_ratio
+        self._last_ratio = clamped
+
+        self.progress_bar.setValue(int(round(clamped * 1000.0)))
+        self.pct_label.setText("{0}%".format(int(round(clamped * 100.0))))
+        if message:
+            self.step_label.setText(str(message))
+        self._pump_events()
+
+    def finish_and_close(self):
+        """進捗を 100% にしてから起動画面を安全に閉じる。"""
+        if self._closed:
+            return
+        try:
+            self.update_step(
+                1.0,
+                lang.Lang(en="Ready", ja=u"起動完了").output(),
+            )
+        except Exception:
+            pass
+        self._closed = True
+        try:
+            self.hide()
+            self.close()
+        except Exception:
+            pass
+        self._pump_events()
+
+    def __enter__(self):
+        self.open_splash()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.finish_and_close()
+        return False
