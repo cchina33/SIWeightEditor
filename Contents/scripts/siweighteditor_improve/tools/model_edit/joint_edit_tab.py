@@ -33,6 +33,29 @@ class JointEditTabMixin(object):
         scroll.setWidget(tab)
         outer_layout.addWidget(scroll)
 
+        # モデル / ボーン修正セッション連動状態バー
+        session_row = QHBoxLayout()
+        session_row.setContentsMargins(0, 0, 0, 0)
+        session_row.setSpacing(6)
+
+        self.jnt_session_label = QLabel("")
+        self.jnt_session_label.setWordWrap(True)
+        self.jnt_session_label.setMargin(5)
+        qt.change_button_color(self.jnt_session_label, textColor=[210, 215, 225], bgColor=[46, 48, 54])
+        session_row.addWidget(self.jnt_session_label, 1)
+
+        self.jnt_session_jump_but = QPushButton(
+            lang.Lang(en="Go to Model / Bone Edit", ja=u"モデル / ボーン修正へ").output()
+        )
+        self.jnt_session_jump_but.setMinimumHeight(26)
+        self.jnt_session_jump_but.setVisible(False)
+        self.jnt_session_jump_but.clicked.connect(
+            lambda _checked=False: self.jump_to_tab_by_key("model_bone")
+        )
+        session_row.addWidget(self.jnt_session_jump_but, 0)
+        layout.addLayout(session_row)
+        self._jnt_session_state = "idle"
+
         # 対象範囲設定
         scope_row = QHBoxLayout()
         self.jnt_include_children_chk = QCheckBox(
@@ -643,6 +666,73 @@ class JointEditTabMixin(object):
             self._sync_lra_from_selection(show_status=False)
         except Exception:
             pass
+        try:
+            self._update_joint_session_banner()
+        except Exception:
+            pass
+
+    def _update_joint_session_banner(self):
+        """選択ジョイントのバインド状態とモデル / ボーン修正の修正中状態に応じて上部連動バーを更新する。"""
+        if not hasattr(self, "jnt_session_label") or not hasattr(self, "jnt_session_jump_but"):
+            return
+        shiboken_mod = getattr(qt, "shiboken", None)
+        if shiboken_mod is not None and hasattr(shiboken_mod, "isValid"):
+            if (not shiboken_mod.isValid(self)) or (not shiboken_mod.isValid(self.jnt_session_label)):
+                return
+
+        records = getattr(self, "_records", None) or []
+        editing_count = sum(1 for rec in records if rec.get("status") == "editing")
+        sel_joints = cmds.ls(sl=True, type="joint", long=True) or []
+        active_skins = rig_cleanup_helper.find_skin_clusters_for_joints(sel_joints) if sel_joints else []
+
+        if active_skins:
+            self._jnt_session_state = "bound"
+            self.jnt_session_label.setText(
+                lang.Lang(
+                    en="Bound ({0} skinCluster): Recommend unbinding via 'Model / Bone Edit' (Step 1) first.",
+                    ja=u"バインド中（{0} スキン接続）：先に「モデル / ボーン修正」のステップ 1 で解除することを推奨します。",
+                ).output().format(len(active_skins))
+            )
+            qt.change_button_color(self.jnt_session_label, textColor=[255, 210, 155], bgColor=[68, 48, 36])
+            self.jnt_session_jump_but.setText(
+                lang.Lang(en="Open Step 1 (Unbind)", ja=u"モデル / ボーン修正へ移動").output()
+            )
+            qt.change_button_color(self.jnt_session_jump_but, textColor=[255, 255, 255], bgColor=[168, 104, 46])
+            self.jnt_session_jump_but.setVisible(True)
+        elif editing_count > 0:
+            self._jnt_session_state = "editing"
+            self.jnt_session_label.setText(
+                lang.Lang(
+                    en="Editing ({0} mesh(es) unbound): Adjust joints here, then return to Step 2 to restore weights.",
+                    ja=u"修正中（{0} 件解除済）：ジョイント調整後、ステップ 2 で再バインド＆ウェイト復元してください。",
+                ).output().format(editing_count)
+            )
+            qt.change_button_color(self.jnt_session_label, textColor=[170, 225, 255], bgColor=[38, 54, 70])
+            self.jnt_session_jump_but.setText(
+                lang.Lang(en="Back to Step 2 (Restore)", ja=u"ステップ 2（復元）へ戻る").output()
+            )
+            qt.change_button_color(self.jnt_session_jump_but, textColor=[255, 255, 255], bgColor=[54, 114, 166])
+            self.jnt_session_jump_but.setVisible(True)
+        elif sel_joints:
+            self._jnt_session_state = "unbound"
+            self.jnt_session_label.setText(
+                lang.Lang(
+                    en="Unbound ({0} joint(s) selected): Ready for direct joint adjustment before skinning.",
+                    ja=u"未バインド（{0} 本選択）：スキニング前としてこのままジョイント修正を実行できます。",
+                ).output().format(len(sel_joints))
+            )
+            qt.change_button_color(self.jnt_session_label, textColor=[165, 235, 175], bgColor=[40, 54, 44])
+            self.jnt_session_jump_but.setVisible(False)
+        else:
+            self._jnt_session_state = "idle"
+            self.jnt_session_label.setText(
+                lang.Lang(
+                    en="Select joint(s): Adjust directly before skinning, or link with 'Model / Bone Edit' when bound.",
+                    ja=u"ジョイントを選択してください（スキニング前はそのまま修正可／バインド後はモデル / ボーン修正と連携）。",
+                ).output()
+            )
+            qt.change_button_color(self.jnt_session_label, textColor=[205, 210, 220], bgColor=[46, 48, 54])
+            self.jnt_session_jump_but.setVisible(False)
 
     def _get_radius_target_joints(self):
         """Radius 調整の対象となるビューポート選択ジョイント一覧を返す。"""

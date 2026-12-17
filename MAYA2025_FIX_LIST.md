@@ -164,6 +164,7 @@ Maya 2025 互換化に続き、実務運用で発生した不具合の解消お�
 | **多角形・シンメトリー検査 ＆ タブ表示設定**       | 5角形以上の多角形・不正ポリゴン一括検出＆巡回確認、ワールド／オブジェクト空間シンメトリー崩壊チェック、UI からのタブ表示／非表示カスタマイズ＆自動保存を実装                                                                                                             | `tools/model_edit/mesh_check_helper.py`, `tools/model_edit/cleanup_tab.py`, `tools/model_edit_window.py`                             |
 | **モデル修正安全強化 ＆ 裏面メッシュ作成**         | `Auto` 復元時のミラー／頂点番号入替検知フォールバック、シーン開き直し時の「修正中」自動復帰、選択 JSON の `_old` 退避＆ `_backups` バックアップ、全 7 タブ縦スクロール統一、UV 維持・内側オフセット対応の裏面メッシュ作成機能を追加                                      | `tools/model_edit/core.py`, `tools/model_edit/model_bone_tab.py`, `tools/model_edit/backface_window.py`, `create_backface_mesh.py`   |
 | **ポーズ修正安定化・起動画面 ＆ `Filter` 修正**    | ポーズ修正の `bindMethod=2, 3` 再バインド OpenGL エラー解消＆RAM 退避時の重複分裂防止、ツールボックス起動画面（`ToolboxStartupSplash`）追加、メイン画面 `Filter`・列検索の 5 不具合修正（`Focus` OFF・`hilite_flag` 残存・頂点保持・複数メッシュ除外・`Keep Bone` 連携） | `tools/pose_model_edit/*`, `tools/model_edit/progress_dialog.py`, `tools/model_edit_window.py`, `editor/*`                           |
+| **シンメトリー修正・タブ並び替え・状態連動 ＆ 高精度ミラー改善** | シンメトリー崩壊チェックへの位置スナップ＆反転再構築修正＆ボタン `bool` 引数エラー解消、タブドラッグ並び替え＆既定配列変更（解析タブ既定非表示）、ジョイント修正 4 状態連動バー＆相互ジャンプ連携、高精度ウェイトミラーの表裏法線判別＆中心ズレ・シーム均等化バグ修正 | `tools/model_edit/*`, `tools/model_edit_window.py`, `tools/weight_mirror_copy_helper.py`                                             |
 
 ---
 
@@ -597,3 +598,42 @@ Maya 2025 互換化に続き、実務運用で発生した不具合の解消お�
 
 - **Maya 2025 実機検証結果**
   - Maya 2025（`mayapy.exe`）にて、ポーズモデル修正総合検証テスト（11 項目）、ツールボックス起動画面ライフサイクル＆リロード跨ぎ全 14 段階進捗通知テスト（2 項目）、およびメイン画面 `Filter` 動作・回帰テスト（`Focus` OFF / `hilite_flag` 残存・`Highlite` 単一セル＆ジョイント選択保持・複数メッシュ＆`Show` 絞り込み・`Keep Bone` 連携・`Search` 母集団復帰＆編集後即フィルタの全 6 シナリオ）を実行し、全項目 **PASS** を確認済み。
+
+---
+
+### 18. シンメトリー修正・タブ並び替え／既定配列・状態連動バー ＆ 高精度ウェイトミラーの表裏／中心精度向上
+
+- **シンメトリー崩壊チェックへの「シンメトリー修正機能」追加 ＆ `bool` 引数型エラー解消**
+  - 対象：`Contents/scripts/siweighteditor_improve/tools/model_edit/mesh_check_helper.py`、`Contents/scripts/siweighteditor_improve/tools/model_edit/cleanup_tab.py`
+  - 原因：検査後の修正を実行する機能が未実装だったほか、`QPushButton.clicked` シグナルの `checked: bool` 引数がそのまま `run_symmetry_check_ui(target_meshes=None)` の第 1 引数へ渡り、`TypeError: 'bool' object is not iterable` が発生していた。
+  - 修正内容：
+    - `fix_mesh_symmetry()`・`_fix_single_mesh_symmetry_snap()`・`_fix_single_mesh_symmetry_rebuild()`・`collect_selected_vertices_by_mesh()` を実装し、トポロジと UV を維持した鏡像ペア位置スナップ（中心線 `0.0` 揃え／`+ -> -` / `- -> +` / 平均 / 選択頂点のみ対応）および片側から反転再構築（`polyCut` / `polyChipOff` / 反転 / 法線反転 / 中心マージ）＋自動再チェック＋1 回 Undo チャンクを提供。
+    - ボタン接続を `lambda _checked=False:` へ改めるとともに `run_symmetry_check_ui()` 冒頭で `isinstance(target_meshes, bool)` ガードを追加し、`TypeError` を根本解消。
+
+- **タブのドラッグ＆ドロップ並べ替え・永続保存・リセット ＆ 既定配列変更**
+  - 対象：`Contents/scripts/siweighteditor_improve/tools/model_edit/core.py`、`Contents/scripts/siweighteditor_improve/tools/model_edit_window.py`
+  - 内容：
+    - `load_model_edit_prefs()` / `save_model_edit_prefs()` に `tab_order`（順序リスト）を追加し、`self.tabs.setMovable(True)` と `_on_tab_moved()` でユーザーのドラッグ＆ドロップ並び替え結果を `model_edit_prefs.json` へ自動保存するよう実装（`apply_tab_order()`・`reset_user_tab_order()` による既定順リセット対応）。
+    - `_default_tab_order` を `model_bone → pose_edit → cleanup → bind_mirror → joint_orient → helper_bone → weight_analyzer` の順に変更し、`TAB_VISIBILITY["weight_analyzer"] = False` として「解析 / 保存ウェイト」タブを既定非表示・最後尾へ変更。
+
+- **「ジョイント修正」タブの 4 状態連動バー ＆「モデル / ボーン修正」相互ジャンプ連携**
+  - 対象：`Contents/scripts/siweighteditor_improve/tools/model_edit/joint_edit_tab.py`、`Contents/scripts/siweighteditor_improve/tools/model_edit/model_bone_tab.py`、`Contents/scripts/siweighteditor_improve/tools/model_edit_window.py`
+  - 内容：
+    - スキニング前の調整とモデル修正セッション中のジョイント調整の両運用を迷わず扱えるよう、`joint_edit_tab.py` 最上部に `_update_joint_session_banner()` を新設し、現在の状態に応じて **バインド中（警告・Step 1 推奨）／修正中（ステップ 2 案内）／未バインド（スキニング前として直接修正可）／待機** の 4 状態をリアルタイム表示。
+    - `ModelEditWindow.jump_to_tab_by_key()`（非表示設定だった対象タブの自動再表示付きアクティブ化）を実装し、「ジョイント修正」タブ連動ボタンと「モデル / ボーン修正」タブの `open_joint_edit_tab_but` から相互に行き来できるように統合。
+
+- **高精度ウェイトミラーの表裏密着対応・対称面中心ズレ修正 ＆ 潜在バグ解消**
+  - 対象：`Contents/scripts/siweighteditor_improve/tools/weight_mirror_copy_helper.py`
+  - 原因：
+    - 単一メッシュ内の表裏結合メッシュ（例：ジャケットやスカート等の衣装裏地）に対し、`_make_surface_sampler()` が法線向きを考慮せず `MFnMesh.getClosestPoint()` のみで最寄りポリゴンを選んでいたため、表裏が近い箇所で反対面を拾うリスクがあった。
+    - `_compute_mirror_center_from_pairs()` が全左右ボーン中点の算術平均を使っていたため、スケルトン上半身のわずかな傾き（例：0.7〜0.9 mm 程度のズレ）で `center_val` が `0.0` からずれ、厳密対称なメッシュでも反対側探索点が外れて重心補間誤差（最大約 0.089）が発生していた。
+    - `build_hybrid_mirror_joint_map()` の中央ボーン判定幅が固定値 `1e-3` だったため、微傾斜リグの中央ボーンが「非中央（未対）」として警告ログに並んでいた。
+    - `compute_precision_mirror_weights()` の中央シーム均等化ループが全インフルエンスを走査しながら両側を毎回上書きし、後半ループで前半計算が消えるバグおよび `execute_safe_weight_copy()` の `dst_vtx_map` ショートネームキー未解決があった。
+  - 修正内容：
+    - `_read_mesh_geometry_and_weights()` でワールド頂点法線を取得し、`_make_surface_sampler()` に反転法線と向きが一致する同側ポリゴン・頂点を空間ハッシュ経由で再探索する判別ロジックを追加（オフセット 0 で表裏が重なるメッシュでも表裏混在ゼロを保証）。
+    - `_compute_mirror_center_from_pairs()` を中央値＋スケルトン幅ベースの原点スナップへ改め、単一メッシュ／頂点ミラー時は `_compute_mesh_mirror_center()` によりメッシュ自身の対称中心を優先採用するよう改善。
+    - `build_hybrid_mirror_joint_map()` の中央判定幅 `center_eps` をスケルトン対角長に応じた適正幅（`max(0.02, skel_diag * 0.004)`）へ自動調整し、微傾斜リグでも中央ボーンを正しく認識。
+    - `compute_precision_mirror_weights()` の中央シーム均等化を `handled` セットによる左右ペア 1 回計算（対称平均）へ修正し、`execute_safe_weight_copy()` の `dst_vtx_map` フルパスキー正規化と `required_infs` 空ガードを追加。
+
+- **Maya 2025 実機検証結果**
+  - Maya 2025（`mayapy.exe`）にて、シンメトリー崩壊チェック＆位置スナップ／反転再構築／`bool` ガード（`test_symmetry_fix.py`）、タブ並び替え＆永続保存＆既定配列リセット（`test_tab_reorder.py`）、4 状態連動バー＆相互ジャンプ（`test_joint_session_banner.py`）、および高精度ウェイトミラー（微傾斜リグ＋オフセット 0 表裏結合メッシュ／シーム均等化順非依存／ショートネーム `dst_vtx_map`／X=100 オフセット原点キャラの全 4 項目：`test_weight_mirror_precision.py`）を実行し、全項目 **PASS** を確認済み。

@@ -390,6 +390,26 @@ class ModelBoneTabMixin(object):
         self.open_combine_but.clicked.connect(self.open_combine_window)
         list_layout.addWidget(self.open_combine_but)
 
+        # ボーン・LRA 調整用のジョイント修正タブへのワンクリック移動ボタン
+        self.open_joint_edit_tab_but = QPushButton(
+            lang.Lang(
+                en="Open 'Joint Edit' Tab (LRA / Mirror / Freeze) ->",
+                ja=u"ジョイント修正タブを開く（LRA / ミラー / 回転フリーズ） →",
+            ).output()
+        )
+        self.open_joint_edit_tab_but.setMinimumHeight(26)
+        self.open_joint_edit_tab_but.setToolTip(
+            lang.Lang(
+                en="Switch to the Joint Edit tab to adjust LRA, mirror joints, or freeze rotations (auto-restores if hidden).",
+                ja=u"ボーンの位置・LRA・ミラー・回転フリーズを行う「ジョイント修正」タブへ切り替えます（非表示時は自動表示）。",
+            ).output()
+        )
+        qt.change_button_color(self.open_joint_edit_tab_but, textColor=[215, 232, 250], bgColor=[52, 66, 84])
+        self.open_joint_edit_tab_but.clicked.connect(
+            lambda _checked=False: self.jump_to_tab_by_key("joint_orient")
+        )
+        list_layout.addWidget(self.open_joint_edit_tab_but)
+
         layout.addWidget(list_box, 1)
 
         # ステップ：修正完了
@@ -710,6 +730,8 @@ class ModelBoneTabMixin(object):
         self._update_memory_only_checkbox_state()
         if hasattr(self, "_update_helper_bone_session_banner"):
             self._update_helper_bone_session_banner()
+        if hasattr(self, "_update_joint_session_banner"):
+            self._update_joint_session_banner()
 
     def _on_memory_only_toggled(self, checked):
         """メモリ保持チェックボックス変更時に設定を記録し、再利用モードと排他制御する。"""

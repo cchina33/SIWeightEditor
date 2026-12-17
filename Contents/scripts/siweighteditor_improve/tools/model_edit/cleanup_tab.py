@@ -238,6 +238,7 @@ class CleanupTabMixin(object):
         self.sym_axis_combo.addItem(lang.Lang(en="Y (XZ Plane)", ja=u"Y (XZ 平面)").output(), "Y")
         self.sym_axis_combo.addItem(lang.Lang(en="Z (XY Plane)", ja=u"Z (XY 平面)").output(), "Z")
         self.sym_axis_combo.setFixedWidth(110)
+        self.sym_axis_combo.currentIndexChanged.connect(self._refresh_sym_fix_direction_items)
         row1.addWidget(self.sym_axis_combo)
         v_layout.addLayout(row1)
 
@@ -273,7 +274,7 @@ class CleanupTabMixin(object):
         )
         self.sym_check_but.setMinimumHeight(30)
         qt.change_button_color(self.sym_check_but, textColor=[255, 255, 255], bgColor=[54, 114, 166])
-        self.sym_check_but.clicked.connect(self.run_symmetry_check_ui)
+        self.sym_check_but.clicked.connect(lambda _checked=False: self.run_symmetry_check_ui())
         btn_row.addWidget(self.sym_check_but, 2)
 
         self.sym_select_broken_but = QPushButton(
@@ -329,6 +330,74 @@ class CleanupTabMixin(object):
             sym_hdr.setSectionResizeMode(col_i, QHeaderView.ResizeToContents)
         self.sym_table.cellDoubleClicked.connect(self._on_sym_table_double_clicked)
         v_layout.addWidget(self.sym_table)
+
+        # シンメトリー修正コントロール枠
+        sep = QFrame()
+        sep.setFrameShape(QFrame.HLine)
+        sep.setFrameShadow(QFrame.Sunken)
+        v_layout.addWidget(sep)
+
+        fix_row1 = QHBoxLayout()
+        fix_row1.setSpacing(6)
+        fix_row1.addWidget(QLabel(lang.Lang(en="Fix Mode:", ja=u"修正方式:").output()))
+
+        self.sym_fix_mode_combo = QComboBox()
+        self.sym_fix_mode_combo.addItem(
+            lang.Lang(
+                en="Snap Positions (Keep Topology / UV)",
+                ja=u"位置スナップ修正（トポロジ・UV 維持）",
+            ).output(),
+            "snap",
+        )
+        self.sym_fix_mode_combo.addItem(
+            lang.Lang(
+                en="Rebuild Half Mirror (Fix Topology)",
+                ja=u"片側から反転再構築（トポロジ修正）",
+            ).output(),
+            "rebuild",
+        )
+        self.sym_fix_mode_combo.currentIndexChanged.connect(self._refresh_sym_fix_direction_items)
+        fix_row1.addWidget(self.sym_fix_mode_combo, 1)
+
+        fix_row1.addWidget(QLabel(lang.Lang(en="Direction:", ja=u"基準方向:").output()))
+        self.sym_fix_dir_combo = QComboBox()
+        self.sym_fix_dir_combo.currentIndexChanged.connect(self._update_sym_fix_option_states)
+        fix_row1.addWidget(self.sym_fix_dir_combo, 1)
+        v_layout.addLayout(fix_row1)
+
+        fix_row2 = QHBoxLayout()
+        fix_row2.setSpacing(8)
+        self.sym_fix_seam_chk = QCheckBox(
+            lang.Lang(
+                en="Snap Center Seam to 0",
+                ja=u"中心線も 0 へスナップ",
+            ).output()
+        )
+        self.sym_fix_seam_chk.setChecked(True)
+        fix_row2.addWidget(self.sym_fix_seam_chk)
+
+        self.sym_fix_sel_only_chk = QCheckBox(
+            lang.Lang(
+                en="Selected Verts Only (Snap)",
+                ja=u"選択頂点のみ修正（位置スナップ時）",
+            ).output()
+        )
+        self.sym_fix_sel_only_chk.setChecked(False)
+        fix_row2.addWidget(self.sym_fix_sel_only_chk)
+
+        fix_row2.addStretch(1)
+
+        self.sym_fix_exec_but = QPushButton(
+            lang.Lang(en="Fix Symmetry", ja=u"シンメトリーを修正").output()
+        )
+        self.sym_fix_exec_but.setMinimumHeight(30)
+        self.sym_fix_exec_but.setMinimumWidth(148)
+        qt.change_button_color(self.sym_fix_exec_but, textColor=[255, 255, 255], bgColor=[46, 126, 86])
+        self.sym_fix_exec_but.clicked.connect(lambda _checked=False: self.run_symmetry_fix_ui())
+        fix_row2.addWidget(self.sym_fix_exec_but)
+        v_layout.addLayout(fix_row2)
+
+        self._refresh_sym_fix_direction_items()
 
         return box
 
@@ -763,9 +832,225 @@ class CleanupTabMixin(object):
                 error=False,
             )
 
-    def run_symmetry_check_ui(self):
+    def run_symmetry_fix_ui(self, confirm_skinned=True):
+        """設定された空間・軸・修正方式に基づきシンメトリーを修正し、自動で再チェックを実行する。"""
+        mode = self.sym_fix_mode_combo.currentData() or "snap"
+        direction = self.sym_fix_dir_combo.currentData() or "pos_to_neg"
+        space = "object" if self.sym_space_obj_rb.isChecked() else "world"
+        axis = self.sym_axis_combo.currentData() or "X"
+        tolerance = float(self.sym_tol_spin.value())
+        snap_seam = True if (mode == "rebuild" or direction == "seam_only") else bool(self.sym_fix_seam_chk.isChecked())
+        use_sel_only = (mode == "snap") and bool(self.sym_fix_sel_only_chk.isChecked())
+
+        selected_verts_map = None
+        if use_sel_only:
+            selected_verts_map = mesh_check_helper.collect_selected_vertices_by_mesh()
+            if not selected_verts_map:
+                self._set_status(
+                    lang.Lang(
+                        en="Select target vertices in viewport, or uncheck 'Selected Verts Only'.",
+                        ja=u"修正対象の頂点をビューポートで選択するか、「選択頂点のみ修正」のチェックを外してください。",
+                    ).output(),
+                    error=True,
+                )
+                return
+            meshes = [m for m in selected_verts_map.keys() if cmds.objExists(m)]
+        else:
+            meshes = mesh_check_helper.collect_polygon_meshes_from_selection()
+            if not meshes and self._sym_check_report:
+                meshes = [
+                    entry["mesh"]
+                    for entry in (self._sym_check_report.get("meshes") or [])
+                    if entry.get("mesh") and cmds.objExists(entry["mesh"])
+                ]
+
+        if not meshes:
+            self._set_status(
+                lang.Lang(
+                    en="Select one or more polygon meshes (or run Check Symmetry first).",
+                    ja=u"対象のポリゴンメッシュを選択するか、先に「シンメトリーをチェック」を実行してください。",
+                ).output(),
+                error=True,
+            )
+            return
+
+        if confirm_skinned:
+            skinned = [m for m in meshes if _get_skin_cluster(m)]
+            if skinned:
+                if mode == "rebuild":
+                    warn_msg = lang.Lang(
+                        en="{0} target mesh(es) have a skinCluster.\n'Rebuild Half Mirror' changes vertex count and topology, which can break skin weights.\nIt is strongly recommended to unbind via Tab 1 (Step 1) first.\n\nContinue anyway?",
+                        ja=u"対象メッシュのうち {0} 件はスキニング済みです。\n「片側から反転再構築」は頂点数やトポロジを変更するため、バインドしたまま実行するとウェイトが崩れます。\n先に「モデル / ボーン修正」タブのステップ 1 で記録・解除することを推奨します。\n\nこのまま修正を実行しますか？",
+                    ).output().format(len(skinned))
+                else:
+                    warn_msg = lang.Lang(
+                        en="{0} target mesh(es) have a skinCluster.\nModifying vertex positions while bound may cause deformation offset.\nIt is recommended to unbind via Tab 1 (Step 1) first.\n\nContinue anyway?",
+                        ja=u"対象メッシュのうち {0} 件はスキニング済みです。\nバインドしたまま頂点位置を移動すると変形基準とズレが生じる場合があります。\n先に「モデル / ボーン修正」タブのステップ 1 で記録・解除することを推奨します。\n\nこのまま修正を実行しますか？",
+                    ).output().format(len(skinned))
+                ans = QMessageBox.warning(
+                    self,
+                    "SIWeightEditor Improve",
+                    warn_msg,
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
+                )
+                if ans != QMessageBox.Yes:
+                    return
+
+        cmds.undoInfo(openChunk=True, chunkName="SIWE_FixMeshSymmetry")
+        try:
+            fix_res = mesh_check_helper.fix_mesh_symmetry(
+                meshes,
+                space=space,
+                axis=axis,
+                tolerance=tolerance,
+                mode=mode,
+                direction=direction,
+                snap_seam=snap_seam,
+                selected_verts_map=selected_verts_map,
+            )
+            if not use_sel_only:
+                existing_meshes = [m for m in meshes if cmds.objExists(m)]
+                if existing_meshes:
+                    cmds.select(existing_meshes, replace=True)
+        except Exception as exc:
+            self._set_status(
+                lang.Lang(
+                    en="Symmetry Fix error: {0}",
+                    ja=u"シンメトリー修正エラー: {0}",
+                ).output().format(exc),
+                error=True,
+            )
+            raise
+        finally:
+            cmds.undoInfo(closeChunk=True)
+
+        # 修正直後の状態を即座に再チェックしてテーブル・サマリーバナーへ反映する
+        self.run_symmetry_check_ui(target_meshes=meshes)
+        post_report = self._sym_check_report or {}
+        post_rate = float(post_report.get("symmetry_rate", 0.0))
+        post_ok = bool(post_report.get("is_symmetric", False))
+        skipped = fix_res.get("skipped") or []
+
+        if skipped and len(skipped) == len(meshes):
+            skip_desc = ", ".join("{0}({1})".format(n, r) for n, r in skipped)
+            self._set_status(
+                lang.Lang(
+                    en="Symmetry Fix skipped: {0}",
+                    ja=u"シンメトリー修正をスキップしました（基準側のフェースが見つかりません）: {0}",
+                ).output().format(skip_desc),
+                error=True,
+            )
+            return
+
+        if mode == "rebuild":
+            msg = lang.Lang(
+                en="Symmetry Rebuilt ({0} mesh(es)) -> Re-check Rate: {1:.1f}%",
+                ja=u"片側からの反転再構築が完了しました（{0} メッシュ）→ 再チェック対称率: {1:.1f}%",
+            ).output().format(len(meshes) - len(skipped), post_rate)
+        else:
+            msg = lang.Lang(
+                en="Symmetry Snapped (Moved: {0} verts / Seam: {1}) -> Re-check Rate: {2:.1f}%",
+                ja=u"シンメトリー位置スナップ完了（移動: {0} 頂点 / 中心補正: {1}）→ 再チェック対称率: {2:.1f}%",
+            ).output().format(
+                fix_res["total_moved_verts"],
+                fix_res["total_snapped_seam"],
+                post_rate,
+            )
+        self._set_status(msg, error=(not post_ok))
+
+    def _refresh_sym_fix_direction_items(self, *_args):
+        """修正方式と選択中の対称軸（X/Y/Z）に合わせて基準方向コンボボックスの項目を更新する。"""
+        if not hasattr(self, "sym_fix_dir_combo") or not hasattr(self, "sym_fix_mode_combo"):
+            return
+        prev_dir = self.sym_fix_dir_combo.currentData() or "pos_to_neg"
+        axis = (self.sym_axis_combo.currentData() or "X") if hasattr(self, "sym_axis_combo") else "X"
+        mode = self.sym_fix_mode_combo.currentData() or "snap"
+
+        self.sym_fix_dir_combo.blockSignals(True)
+        try:
+            self.sym_fix_dir_combo.clear()
+            if mode == "rebuild":
+                items = [
+                    (
+                        "pos_to_neg",
+                        lang.Lang(
+                            en="Keep +{0} -> Rebuild -{0}",
+                            ja=u"+{0} 側を残して -{0} 側を再構築",
+                        ).output().format(axis),
+                    ),
+                    (
+                        "neg_to_pos",
+                        lang.Lang(
+                            en="Keep -{0} -> Rebuild +{0}",
+                            ja=u"-{0} 側を残して +{0} 側を再構築",
+                        ).output().format(axis),
+                    ),
+                ]
+            else:
+                items = [
+                    (
+                        "pos_to_neg",
+                        lang.Lang(
+                            en="+{0} Side -> -{0} Side",
+                            ja=u"+{0} 側 → -{0} 側",
+                        ).output().format(axis),
+                    ),
+                    (
+                        "neg_to_pos",
+                        lang.Lang(
+                            en="-{0} Side -> +{0} Side",
+                            ja=u"-{0} 側 → +{0} 側",
+                        ).output().format(axis),
+                    ),
+                    (
+                        "average",
+                        lang.Lang(
+                            en="Average (Midpoint)",
+                            ja=u"平均（中間へ揃える）",
+                        ).output(),
+                    ),
+                    (
+                        "seam_only",
+                        lang.Lang(
+                            en="Center Seam Only (0.0)",
+                            ja=u"中心線のみ 0 へ揃える",
+                        ).output(),
+                    ),
+                ]
+
+            restore_idx = 0
+            for idx, (data_key, label_text) in enumerate(items):
+                self.sym_fix_dir_combo.addItem(label_text, data_key)
+                if data_key == prev_dir:
+                    restore_idx = idx
+            self.sym_fix_dir_combo.setCurrentIndex(restore_idx)
+        finally:
+            self.sym_fix_dir_combo.blockSignals(False)
+
+        self._update_sym_fix_option_states()
+
+    def _update_sym_fix_option_states(self, *_args):
+        """選択されている修正方式・基準方向に応じて補助チェックボックスの有効状態を制御する。"""
+        if not hasattr(self, "sym_fix_mode_combo"):
+            return
+        mode = self.sym_fix_mode_combo.currentData() or "snap"
+        direction = self.sym_fix_dir_combo.currentData() or "pos_to_neg"
+        is_snap = (mode == "snap")
+        if hasattr(self, "sym_fix_sel_only_chk"):
+            self.sym_fix_sel_only_chk.setEnabled(is_snap)
+        if hasattr(self, "sym_fix_seam_chk"):
+            self.sym_fix_seam_chk.setEnabled(is_snap and (direction != "seam_only"))
+
+    def run_symmetry_check_ui(self, target_meshes=None):
         """選択メッシュのシンメトリー崩壊チェック（Object 空間 / World 空間）を実行する。"""
-        meshes = mesh_check_helper.collect_polygon_meshes_from_selection()
+        if isinstance(target_meshes, bool):
+            target_meshes = None
+        meshes = (
+            [m for m in target_meshes if cmds.objExists(m)]
+            if target_meshes is not None
+            else mesh_check_helper.collect_polygon_meshes_from_selection()
+        )
         if not meshes:
             self._set_status(
                 lang.Lang(
@@ -953,6 +1238,133 @@ class CleanupTabMixin(object):
                 ).output().format(mesh_path.rsplit("|", 1)[-1]),
                 error=False,
             )
+
+    def run_symmetry_fix_ui(self, confirm_skinned=True):
+        """設定された空間・軸・修正方式に基づきシンメトリーを修正し、自動で再チェックを実行する。"""
+        mode = self.sym_fix_mode_combo.currentData() or "snap"
+        direction = self.sym_fix_dir_combo.currentData() or "pos_to_neg"
+        space = "object" if self.sym_space_obj_rb.isChecked() else "world"
+        axis = self.sym_axis_combo.currentData() or "X"
+        tolerance = float(self.sym_tol_spin.value())
+        snap_seam = True if (mode == "rebuild" or direction == "seam_only") else bool(self.sym_fix_seam_chk.isChecked())
+        use_sel_only = (mode == "snap") and bool(self.sym_fix_sel_only_chk.isChecked())
+
+        selected_verts_map = None
+        if use_sel_only:
+            selected_verts_map = mesh_check_helper.collect_selected_vertices_by_mesh()
+            if not selected_verts_map:
+                self._set_status(
+                    lang.Lang(
+                        en="Select target vertices in viewport, or uncheck 'Selected Verts Only'.",
+                        ja=u"修正対象の頂点をビューポートで選択するか、「選択頂点のみ修正」のチェックを外してください。",
+                    ).output(),
+                    error=True,
+                )
+                return
+            meshes = [m for m in selected_verts_map.keys() if cmds.objExists(m)]
+        else:
+            meshes = mesh_check_helper.collect_polygon_meshes_from_selection()
+            if not meshes and self._sym_check_report:
+                meshes = [
+                    entry["mesh"]
+                    for entry in (self._sym_check_report.get("meshes") or [])
+                    if entry.get("mesh") and cmds.objExists(entry["mesh"])
+                ]
+
+        if not meshes:
+            self._set_status(
+                lang.Lang(
+                    en="Select one or more polygon meshes (or run Check Symmetry first).",
+                    ja=u"対象のポリゴンメッシュを選択するか、先に「シンメトリーをチェック」を実行してください。",
+                ).output(),
+                error=True,
+            )
+            return
+
+        if confirm_skinned:
+            skinned = [m for m in meshes if _get_skin_cluster(m)]
+            if skinned:
+                if mode == "rebuild":
+                    warn_msg = lang.Lang(
+                        en="{0} target mesh(es) have a skinCluster.\n'Rebuild Half Mirror' changes vertex count and topology, which can break skin weights.\nIt is strongly recommended to unbind via Tab 1 (Step 1) first.\n\nContinue anyway?",
+                        ja=u"対象メッシュのうち {0} 件はスキニング済みです。\n「片側から反転再構築」は頂点数やトポロジを変更するため、バインドしたまま実行するとウェイトが崩れます。\n先に「モデル / ボーン修正」タブのステップ 1 で記録・解除することを推奨します。\n\nこのまま修正を実行しますか？",
+                    ).output().format(len(skinned))
+                else:
+                    warn_msg = lang.Lang(
+                        en="{0} target mesh(es) have a skinCluster.\nModifying vertex positions while bound may cause deformation offset.\nIt is recommended to unbind via Tab 1 (Step 1) first.\n\nContinue anyway?",
+                        ja=u"対象メッシュのうち {0} 件はスキニング済みです。\nバインドしたまま頂点位置を移動すると変形基準とズレが生じる場合があります。\n先に「モデル / ボーン修正」タブのステップ 1 で記録・解除することを推奨します。\n\nこのまま修正を実行しますか？",
+                    ).output().format(len(skinned))
+                ans = QMessageBox.warning(
+                    self,
+                    "SIWeightEditor Improve",
+                    warn_msg,
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
+                )
+                if ans != QMessageBox.Yes:
+                    return
+
+        cmds.undoInfo(openChunk=True, chunkName="SIWE_FixMeshSymmetry")
+        try:
+            fix_res = mesh_check_helper.fix_mesh_symmetry(
+                meshes,
+                space=space,
+                axis=axis,
+                tolerance=tolerance,
+                mode=mode,
+                direction=direction,
+                snap_seam=snap_seam,
+                selected_verts_map=selected_verts_map,
+            )
+            if not use_sel_only:
+                existing_meshes = [m for m in meshes if cmds.objExists(m)]
+                if existing_meshes:
+                    cmds.select(existing_meshes, replace=True)
+        except Exception as exc:
+            self._set_status(
+                lang.Lang(
+                    en="Symmetry Fix error: {0}",
+                    ja=u"シンメトリー修正エラー: {0}",
+                ).output().format(exc),
+                error=True,
+            )
+            raise
+        finally:
+            cmds.undoInfo(closeChunk=True)
+
+        # 修正直後の状態を即座に再チェックしてテーブル・サマリーバナーへ反映する
+        self.run_symmetry_check_ui(target_meshes=meshes)
+        post_report = self._sym_check_report or {}
+        post_rate = float(post_report.get("symmetry_rate", 0.0))
+        post_ok = bool(post_report.get("is_symmetric", False))
+        skipped = fix_res.get("skipped") or []
+
+        if skipped and len(skipped) == len(meshes):
+            skip_desc = ", ".join("{0}({1})".format(n, r) for n, r in skipped)
+            self._set_status(
+                lang.Lang(
+                    en="Symmetry Fix skipped: {0}",
+                    ja=u"シンメトリー修正をスキップしました（基準側のフェースが見つかりません）: {0}",
+                ).output().format(skip_desc),
+                error=True,
+            )
+            return
+
+        if mode == "rebuild":
+            msg = lang.Lang(
+                en="Symmetry Rebuilt ({0} mesh(es)) -> Re-check Rate: {1:.1f}%",
+                ja=u"片側からの反転再構築が完了しました（{0} メッシュ）→ 再チェック対称率: {1:.1f}%",
+            ).output().format(len(meshes) - len(skipped), post_rate)
+        else:
+            msg = lang.Lang(
+                en="Symmetry Snapped (Moved: {0} verts / Seam: {1}) -> Re-check Rate: {2:.1f}%",
+                ja=u"シンメトリー位置スナップ完了（移動: {0} 頂点 / 中心補正: {1}）→ 再チェック対称率: {2:.1f}%",
+            ).output().format(
+                fix_res["total_moved_verts"],
+                fix_res["total_snapped_seam"],
+                post_rate,
+            )
+        self._set_status(msg, error=(not post_ok))
 
     def run_mesh_cleanup_ui(self, select_only=True):
         """選択ポリゴンメッシュに対して Mesh Cleanup（検出選択または自動修正）を実行する。"""

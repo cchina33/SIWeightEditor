@@ -33,6 +33,17 @@ def _mirror_point(pt, axis_idx, center_val=0.0):
     return (coords[0], coords[1], coords[2])
 
 
+def _mirror_normal(nrm, axis_idx):
+    """指定軸について対称面で反転した単位法線ベクトルタプルを返す。"""
+    coords = [float(nrm[0]), float(nrm[1]), float(nrm[2])]
+    coords[axis_idx] = -coords[axis_idx]
+    return (coords[0], coords[1], coords[2])
+
+
+def _dot3(a, b):
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
 def _dist_sq(p1, p2):
     dx = p1[0] - p2[0]
     dy = p1[1] - p2[1]
@@ -173,7 +184,7 @@ def build_hybrid_mirror_joint_map(
     center_val=0.0,
     use_position_fallback=True,
     pos_tol=None,
-    center_eps=1e-3,
+    center_eps=None,
 ):
     """命名規則＋3D 座標フォールバックで左右対称ボーンの対応辞書を構築する。"""
     axis_idx = PLANE_AXIS_MAP.get(plane, 0)
@@ -193,6 +204,24 @@ def build_hybrid_mirror_joint_map(
                     joint_positions[jnt] = (float(p[0]), float(p[1]), float(p[2]))
                 except Exception:
                     pass
+
+    # スケルトン全体のサイズから対称位置の許容誤差と中央ボーン判定幅を算出する
+    pts_all = [joint_positions[j] for j in unique_joints if j in joint_positions]
+    if len(pts_all) >= 2:
+        xs = [p[0] for p in pts_all]
+        ys = [p[1] for p in pts_all]
+        zs = [p[2] for p in pts_all]
+        skel_diag = math.sqrt(
+            (max(xs) - min(xs)) ** 2
+            + (max(ys) - min(ys)) ** 2
+            + (max(zs) - min(zs)) ** 2
+        )
+    else:
+        skel_diag = 0.0
+
+    if center_eps is None:
+        # リグの微小な傾きによる中央ボーン誤検出を防ぎつつ、近接する左右ボーンと干渉しない幅を採用する
+        center_eps = max(0.02, skel_diag * 0.004) if skel_diag > 0.0 else 1e-3
 
     mirror_map = {}
     name_pairs = []
@@ -214,19 +243,7 @@ def build_hybrid_mirror_joint_map(
     unmatched = [j for j in unique_joints if j not in mirror_map]
     if use_position_fallback and unmatched:
         if pos_tol is None:
-            pts = [joint_positions[j] for j in unique_joints if j in joint_positions]
-            if len(pts) >= 2:
-                xs = [p[0] for p in pts]
-                ys = [p[1] for p in pts]
-                zs = [p[2] for p in pts]
-                diag = math.sqrt(
-                    (max(xs) - min(xs)) ** 2
-                    + (max(ys) - min(ys)) ** 2
-                    + (max(zs) - min(zs)) ** 2
-                )
-                pos_tol = max(0.5, diag * 0.04)
-            else:
-                pos_tol = 1.0
+            pos_tol = max(0.5, skel_diag * 0.04) if skel_diag > 0.0 else 1.0
         tol_sq = float(pos_tol) * float(pos_tol)
 
         sided_candidates = []
@@ -331,6 +348,17 @@ def _read_mesh_geometry_and_weights(mesh_node, skin_cluster):
     num_verts = mesh_fn.numVertices
     pts = mesh_fn.getPoints(om2.MSpace.kWorld)
     vtx_positions = [(float(pt.x), float(pt.y), float(pt.z)) for pt in pts]
+    vtx_normals = []
+    try:
+        raw_normals = mesh_fn.getVertexNormals(False, om2.MSpace.kWorld)
+        for n in raw_normals:
+            nl = math.sqrt(n.x * n.x + n.y * n.y + n.z * n.z)
+            if nl > 1e-9:
+                vtx_normals.append((float(n.x / nl), float(n.y / nl), float(n.z / nl)))
+            else:
+                vtx_normals.append((0.0, 0.0, 0.0))
+    except Exception:
+        vtx_normals = [(0.0, 0.0, 0.0)] * num_verts
 
     skin_sel = om2.MGlobal.getSelectionListByName(skin_cluster)
     skin_fn = oma2.MFnSkinCluster(skin_sel.getDependNode(0))
@@ -359,6 +387,7 @@ def _read_mesh_geometry_and_weights(mesh_node, skin_cluster):
         "mesh_fn": mesh_fn,
         "num_verts": num_verts,
         "vtx_positions": vtx_positions,
+        "vtx_normals": vtx_normals,
         "skin_fn": skin_fn,
         "inf_paths": inf_paths,
         "inf_count": inf_count,
@@ -367,30 +396,194 @@ def _read_mesh_geometry_and_weights(mesh_node, skin_cluster):
     }
 
 
-def _make_surface_sampler(mesh_fn, vtx_positions, sample_mode="auto", snap_tol=SNAP_TOL_DEFAULT):
-    """OpenMaya MFnMesh.getClosestPoint を使った高速サーフェス補間サンプラーを生成する。"""
+def _make_surface_sampler(
+    mesh_fn,
+    vtx_positions,
+    sample_mode="auto",
+    snap_tol=SNAP_TOL_DEFAULT,
+    vtx_normals=None,
+):
+    """OpenMaya MFnMesh.getClosestPoint に法線向き判別を加えた高速サーフェス補間サンプラーを生成する。"""
     poly_verts_cache = {}
+    poly_normal_cache = {}
+    spatial_cache = {}
 
-    def _sampler(query_pt):
+    def _get_poly_verts(poly_id):
+        vids = poly_verts_cache.get(poly_id)
+        if vids is None:
+            vids = list(mesh_fn.getPolygonVertices(poly_id))
+            poly_verts_cache[poly_id] = vids
+        return vids
+
+    def _get_poly_normal(poly_id):
+        nrm = poly_normal_cache.get(poly_id)
+        if nrm is None:
+            try:
+                nv = mesh_fn.getPolygonNormal(poly_id, om2.MSpace.kWorld)
+                nl = math.sqrt(nv.x * nv.x + nv.y * nv.y + nv.z * nv.z)
+                nrm = (float(nv.x / nl), float(nv.y / nl), float(nv.z / nl)) if nl > 1e-9 else (0.0, 0.0, 0.0)
+            except Exception:
+                nrm = (0.0, 0.0, 0.0)
+            poly_normal_cache[poly_id] = nrm
+        return nrm
+
+    def _ensure_spatial_index():
+        """表裏密着部の法線反転を検出した際のみ、同側探索用の空間ハッシュと隣接面表を遅延構築する。"""
+        if spatial_cache:
+            return spatial_cache
+        num_v = len(vtx_positions)
+        if num_v > 0:
+            xs = [p[0] for p in vtx_positions]
+            ys = [p[1] for p in vtx_positions]
+            zs = [p[2] for p in vtx_positions]
+            diag = math.sqrt(
+                (max(xs) - min(xs)) ** 2
+                + (max(ys) - min(ys)) ** 2
+                + (max(zs) - min(zs)) ** 2
+            )
+            cell_size = max(0.5, diag / 40.0)
+        else:
+            cell_size = 1.0
+        inv_cell = 1.0 / cell_size
+
+        grid = defaultdict(list)
+        for vid, pt in enumerate(vtx_positions):
+            key = (
+                int(math.floor(pt[0] * inv_cell)),
+                int(math.floor(pt[1] * inv_cell)),
+                int(math.floor(pt[2] * inv_cell)),
+            )
+            grid[key].append(vid)
+
+        vtx_to_polys = defaultdict(list)
+        num_polys = mesh_fn.numPolygons
+        for pid in range(num_polys):
+            for vid in _get_poly_verts(pid):
+                vtx_to_polys[vid].append(pid)
+
+        spatial_cache["inv_cell"] = inv_cell
+        spatial_cache["grid"] = grid
+        spatial_cache["vtx_to_polys"] = vtx_to_polys
+        return spatial_cache
+
+    def _find_same_side_sample(query_pt, query_normal):
+        """法線向きが一致する側（表または裏）から最も近い頂点・ポリゴンを探索して補間係数を返す。"""
+        sc = _ensure_spatial_index()
+        inv_cell = sc["inv_cell"]
+        grid = sc["grid"]
+        vtx_to_polys = sc["vtx_to_polys"]
+
+        cx = int(math.floor(query_pt[0] * inv_cell))
+        cy = int(math.floor(query_pt[1] * inv_cell))
+        cz = int(math.floor(query_pt[2] * inv_cell))
+
+        best_v = None
+        best_v_d2 = float("inf")
+        # まず周囲 3x3x3 セル内で法線向きが一致する最寄り頂点を探す
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    for vid in grid.get((cx + dx, cy + dy, cz + dz), ()):
+                        if vtx_normals and vid < len(vtx_normals):
+                            vn = vtx_normals[vid]
+                            if (vn[0] != 0.0 or vn[1] != 0.0 or vn[2] != 0.0) and _dot3(vn, query_normal) < -0.05:
+                                continue
+                        d2 = _dist_sq(query_pt, vtx_positions[vid])
+                        if d2 < best_v_d2:
+                            best_v_d2 = d2
+                            best_v = vid
+
+        # 近傍セルに見つからない場合のみ全頂点へフォールバックする
+        if best_v is None:
+            for vid, pt in enumerate(vtx_positions):
+                if vtx_normals and vid < len(vtx_normals):
+                    vn = vtx_normals[vid]
+                    if (vn[0] != 0.0 or vn[1] != 0.0 or vn[2] != 0.0) and _dot3(vn, query_normal) < -0.05:
+                        continue
+                d2 = _dist_sq(query_pt, pt)
+                if d2 < best_v_d2:
+                    best_v_d2 = d2
+                    best_v = vid
+
+        if best_v is None:
+            return []
+
+        if sample_mode == "nearest" or (sample_mode == "auto" and best_v_d2 <= (snap_tol * snap_tol)):
+            return [(best_v, 1.0)]
+
+        # 見つかった同側頂点に隣接するポリゴン群から、法線が一致し距離最小の三角形を補間する
+        cand_polys = vtx_to_polys.get(best_v, ())
+        best_poly_d2 = float("inf")
+        best_terms = [(best_v, 1.0)]
+        for pid in cand_polys:
+            pn = _get_poly_normal(pid)
+            if (pn[0] != 0.0 or pn[1] != 0.0 or pn[2] != 0.0) and _dot3(pn, query_normal) < -0.05:
+                continue
+            pvids = _get_poly_verts(pid)
+            if len(pvids) < 3:
+                continue
+            v0 = pvids[0]
+            p0 = vtx_positions[v0]
+            for idx in range(1, len(pvids) - 1):
+                v1 = pvids[idx]
+                v2 = pvids[idx + 1]
+                d2, (u, v, w) = _closest_point_barycentric_on_triangle(
+                    query_pt, p0, vtx_positions[v1], vtx_positions[v2]
+                )
+                if d2 < best_poly_d2:
+                    best_poly_d2 = d2
+                    terms = []
+                    if u > 1e-9:
+                        terms.append((v0, u))
+                    if v > 1e-9:
+                        terms.append((v1, v))
+                    if w > 1e-9:
+                        terms.append((v2, w))
+                    if terms:
+                        best_terms = terms
+        return best_terms
+
+    def _sampler(query_pt, query_normal=None):
         try:
             _, poly_id = mesh_fn.getClosestPoint(
                 om2.MPoint(query_pt[0], query_pt[1], query_pt[2]),
                 om2.MSpace.kWorld,
             )
-            poly_vids = poly_verts_cache.get(poly_id)
-            if poly_vids is None:
-                poly_vids = list(mesh_fn.getPolygonVertices(poly_id))
-                poly_verts_cache[poly_id] = poly_vids
-            return sample_polygon_barycentric_weights(
+            poly_vids = _get_poly_verts(poly_id)
+            has_q_nrm = (
+                query_normal is not None
+                and vtx_normals is not None
+                and (query_normal[0] != 0.0 or query_normal[1] != 0.0 or query_normal[2] != 0.0)
+            )
+            if has_q_nrm:
+                # 取得した面が反対向き（表裏の取り違え）であれば同側の面を再探索する
+                pn = _get_poly_normal(poly_id)
+                if (pn[0] != 0.0 or pn[1] != 0.0 or pn[2] != 0.0) and _dot3(pn, query_normal) < -0.05:
+                    same_terms = _find_same_side_sample(query_pt, query_normal)
+                    if same_terms:
+                        return same_terms
+
+            terms = sample_polygon_barycentric_weights(
                 query_pt,
                 poly_vids,
                 vtx_positions,
                 sample_mode=sample_mode,
                 snap_tol=snap_tol,
             )
+            if has_q_nrm and len(terms) == 1:
+                # 同一座標に表裏頂点が重なっている場合、法線向きが逆なら同側頂点を採用する
+                sv = terms[0][0]
+                if sv < len(vtx_normals):
+                    vn = vtx_normals[sv]
+                    if (vn[0] != 0.0 or vn[1] != 0.0 or vn[2] != 0.0) and _dot3(vn, query_normal) < -0.05:
+                        same_terms = _find_same_side_sample(query_pt, query_normal)
+                        if same_terms:
+                            return same_terms
+            return terms
         except Exception:
             return []
 
+    _sampler._accepts_normal = True
     return _sampler
 
 
@@ -423,6 +616,7 @@ def compute_precision_mirror_weights(
     seam_tol=SEAM_TOL_DEFAULT,
     sample_fn=None,
     max_influences=0,
+    vtx_normals=None,
 ):
     """単一メッシュ上の高精度ミラーウェイト差分（頂点ID・新ウェイト・元ウェイト）を算出する。"""
     if not vtx_positions or not all_weights:
@@ -443,6 +637,7 @@ def compute_precision_mirror_weights(
                     best_v = idx
             return [(best_v, 1.0)]
 
+    sampler_accepts_normal = bool(getattr(sample_fn, "_accepts_normal", False))
     explicit_component_mode = target_vtx_indices is not None
     candidate_vids = list(target_vtx_indices) if explicit_component_mode else list(range(num_verts))
     src_filter_set = set(filter_src_inf_indices) if filter_src_inf_indices else None
@@ -463,7 +658,11 @@ def compute_precision_mirror_weights(
 
         org_w = all_weights[vid]
         mir_pt = _mirror_point(pos, axis_idx, center_val)
-        terms = sample_fn(mir_pt)
+        if sampler_accepts_normal and vtx_normals and vid < len(vtx_normals):
+            mir_nrm = _mirror_normal(vtx_normals[vid], axis_idx)
+            terms = sample_fn(mir_pt, mir_nrm)
+        else:
+            terms = sample_fn(mir_pt)
         sampled_src = _blend_weights_from_terms(all_weights, terms, inf_count)
         if sampled_src is None:
             continue
@@ -474,21 +673,29 @@ def compute_precision_mirror_weights(
                 continue
 
         if abs(signed) <= seam_tol and equalize_center:
-            # 対称面ちょうど上の頂点は現在値とミラー値を左右均等平均する
+            # 対称面上の頂点は左右ペア単位で 1 回だけ均等平均し、後半ループによる上書きを防ぐ
             mir_w = [0.0] * inf_count
+            handled = set()
             for idx in range(inf_count):
+                if idx in handled:
+                    continue
                 mapped = full_mirror_idx_map.get(idx, idx)
-                w_org = org_w[idx]
-                w_mir = sampled_src[idx]
                 if mapped == idx:
-                    mir_w[idx] += 0.5 * (w_org + w_mir)
-                else:
+                    mir_w[idx] = 0.5 * (org_w[idx] + sampled_src[idx])
+                    handled.add(idx)
+                elif full_mirror_idx_map.get(mapped) == idx:
                     if src_filter_set is None or idx in src_filter_set or mapped in src_filter_set:
-                        avg = 0.5 * (w_org + sampled_src[mapped])
+                        avg = 0.25 * (org_w[idx] + org_w[mapped] + sampled_src[idx] + sampled_src[mapped])
                         mir_w[idx] = avg
                         mir_w[mapped] = avg
                     else:
-                        mir_w[idx] = w_org
+                        mir_w[idx] = org_w[idx]
+                        mir_w[mapped] = org_w[mapped]
+                    handled.add(idx)
+                    handled.add(mapped)
+                else:
+                    mir_w[idx] = org_w[idx]
+                    handled.add(idx)
         else:
             mir_w = [0.0] * inf_count
             for idx, w_val in enumerate(sampled_src):
@@ -521,6 +728,7 @@ def compute_cross_mesh_copy_weights(
     dst_vtx_indices=None,
     sample_fn=None,
     max_influences=0,
+    dst_normals=None,
 ):
     """別メッシュ間（通常コピーおよび左右反転ミラーコピー）の転写ウェイト差分を算出する。"""
     if not src_positions or not src_weights or not dst_positions or not dst_org_weights:
@@ -573,6 +781,7 @@ def compute_cross_mesh_copy_weights(
                     best_v = idx
             return [(best_v, 1.0)]
 
+    sampler_accepts_normal = bool(getattr(sample_fn, "_accepts_normal", False))
     target_vids = list(dst_vtx_indices) if dst_vtx_indices is not None else list(range(len(dst_positions)))
 
     changed_vids = []
@@ -587,7 +796,11 @@ def compute_cross_mesh_copy_weights(
             sampled_src = src_weights[vid]
         else:
             q_pt = _mirror_point(dst_positions[vid], axis_idx, center_val) if mirror else dst_positions[vid]
-            terms = sample_fn(q_pt)
+            if sampler_accepts_normal and dst_normals and vid < len(dst_normals):
+                q_nrm = _mirror_normal(dst_normals[vid], axis_idx) if mirror else dst_normals[vid]
+                terms = sample_fn(q_pt, q_nrm)
+            else:
+                terms = sample_fn(q_pt)
             sampled_src = _blend_weights_from_terms(src_weights, terms, src_inf_cnt)
             if sampled_src is None:
                 continue
@@ -714,20 +927,48 @@ def _ensure_influences_on_skin(skin_cluster, required_joints, unlock_added=True)
 
 
 def _compute_mirror_center_from_pairs(pairs, axis_idx):
-    """左右ペアのワールド座標から対称面の中心値を算出する（原点付近は 0.0 へスナップ）。"""
+    """左右ペアのワールド座標中央値から対称面の中心値を算出する（原点付近の微小ズレは 0.0 へスナップ）。"""
     mids = []
+    spans = []
     for j1, j2 in pairs:
         if cmds.objExists(j1) and cmds.objExists(j2):
             try:
                 p1 = cmds.xform(j1, q=True, ws=True, t=True)
                 p2 = cmds.xform(j2, q=True, ws=True, t=True)
-                mids.append((float(p1[axis_idx]) + float(p2[axis_idx])) * 0.5)
+                c1 = float(p1[axis_idx])
+                c2 = float(p2[axis_idx])
+                mids.append((c1 + c2) * 0.5)
+                spans.append(abs(c1 - c2))
             except Exception:
                 pass
     if not mids:
         return 0.0
-    avg_c = sum(mids) / float(len(mids))
-    return 0.0 if abs(avg_c) < 1e-2 else avg_c
+    mids.sort()
+    n = len(mids)
+    median_c = mids[n // 2] if (n % 2 == 1) else 0.5 * (mids[n // 2 - 1] + mids[n // 2])
+    max_span = max(spans) if spans else 0.0
+    # スケルトン幅に対してごく微小な原点付近の偏り（例: リグのわずかな傾き）は 0.0 にスナップする
+    origin_snap = max(1e-2, max_span * 0.005)
+    return 0.0 if abs(median_c) <= origin_snap else median_c
+
+
+def _compute_mesh_mirror_center(vtx_positions, axis_idx, fallback_center=0.0):
+    """メッシュ自身のワールド座標範囲から対称面中心を算出する（片側専用メッシュ時はフォールバック）。"""
+    if not vtx_positions:
+        return float(fallback_center)
+    vals = [float(pt[axis_idx]) for pt in vtx_positions]
+    min_v = min(vals)
+    max_v = max(vals)
+    span = max_v - min_v
+    if span <= 1e-6:
+        return float(fallback_center)
+    mid = (min_v + max_v) * 0.5
+    if abs(mid) <= 1e-2:
+        mid = 0.0
+    # メッシュが対称面をまたいでおり、スケルトン中心とも大きく乖離していない場合のみメッシュ中心を採用する
+    if min_v < fallback_center < max_v and abs(mid - fallback_center) <= max(0.5, span * 0.05):
+        return mid
+    return float(fallback_center)
 
 
 def _decide_bone_mirror_direction(sel_joints, mirror_map, mesh_data_list, direction, axis_idx, center_val):
@@ -960,10 +1201,16 @@ def execute_precision_weight_mirror(
                     continue
 
             target_vids = comp_vtx_map.get(mesh_node) if target_mode == "component_mirror" else None
+            mesh_center_val = _compute_mesh_mirror_center(
+                mdata["vtx_positions"],
+                axis_idx,
+                fallback_center=center_val,
+            )
             sampler = _make_surface_sampler(
                 mdata["mesh_fn"],
                 mdata["vtx_positions"],
                 sample_mode=sample_mode,
+                vtx_normals=mdata["vtx_normals"],
             )
 
             changed_vids, new_list, org_list = compute_precision_mirror_weights(
@@ -971,13 +1218,14 @@ def execute_precision_weight_mirror(
                 all_weights=mdata["all_weights"],
                 full_mirror_idx_map=full_mirror_idx_map,
                 plane=plane,
-                center_val=center_val,
+                center_val=mesh_center_val,
                 dst_side_sign=dst_side_sign,
                 target_vtx_indices=target_vids,
                 filter_src_inf_indices=filter_src_ids,
                 equalize_center=equalize_center,
                 sample_fn=sampler,
                 max_influences=mdata["max_influences"],
+                vtx_normals=mdata["vtx_normals"],
             )
 
             if changed_vids:
@@ -1028,13 +1276,18 @@ def execute_safe_weight_copy(
             if lm != src_mesh and lm not in seen:
                 seen.add(lm)
                 target_meshes.append(lm)
+    normalized_vtx_map = {}
     if dst_vtx_map:
-        for m in dst_vtx_map.keys():
+        for m, vids in dst_vtx_map.items():
             if cmds.objExists(m):
                 lm = (cmds.ls(m, long=True) or [m])[0]
                 if lm not in seen:
                     seen.add(lm)
                     target_meshes.append(lm)
+                if vids is not None:
+                    merged = set(normalized_vtx_map.get(lm, []))
+                    merged.update(int(v) for v in vids)
+                    normalized_vtx_map[lm] = sorted(merged)
 
     if not target_meshes:
         raise RuntimeError("コピー先のメッシュまたは頂点を選択してください。")
@@ -1069,11 +1322,14 @@ def execute_safe_weight_copy(
         (mirror_joint_map.get(j, j) if mirror else j) for j in src_infs
     ]
     required_infs = list(dict.fromkeys(j for j in required_infs if cmds.objExists(j)))
+    if not required_infs:
+        raise RuntimeError("コピー元のスキンクラスタから有効なジョイントを取得できませんでした。")
 
     src_sampler = _make_surface_sampler(
         src_data["mesh_fn"],
         src_data["vtx_positions"],
         sample_mode="surface" if copy_mode == "surface" else ("nearest" if copy_mode == "nearest" else "auto"),
+        vtx_normals=src_data["vtx_normals"],
     )
 
     result = {
@@ -1120,7 +1376,7 @@ def execute_safe_weight_copy(
                         result["added_influences"].append(mj)
 
             dst_data = _read_mesh_geometry_and_weights(dst_mesh, dst_sc)
-            vtx_subset = dst_vtx_map.get(dst_mesh) if dst_vtx_map else None
+            vtx_subset = normalized_vtx_map.get(dst_mesh) if normalized_vtx_map else None
 
             changed_vids, new_list, org_list = compute_cross_mesh_copy_weights(
                 src_positions=src_data["vtx_positions"],
@@ -1137,6 +1393,7 @@ def execute_safe_weight_copy(
                 dst_vtx_indices=vtx_subset,
                 sample_fn=src_sampler,
                 max_influences=dst_data["max_influences"],
+                dst_normals=dst_data["vtx_normals"],
             )
 
             if changed_vids:

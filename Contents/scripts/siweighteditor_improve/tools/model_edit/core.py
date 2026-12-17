@@ -467,6 +467,7 @@ def load_model_edit_prefs():
         "skip_weight_save": False,
         "dockable": False,
         "tab_visibility": {},
+        "tab_order": [],
     }
     prefs_path = _get_model_edit_prefs_path()
     if not os.path.exists(prefs_path):
@@ -487,6 +488,15 @@ def load_model_edit_prefs():
         if isinstance(raw_tab_vis, dict):
             for tab_k, tab_v in raw_tab_vis.items():
                 tab_vis[str(tab_k)] = bool(tab_v)
+        raw_tab_order = data.get("tab_order")
+        tab_order = []
+        if isinstance(raw_tab_order, list):
+            seen_order = set()
+            for tab_k in raw_tab_order:
+                key_str = str(tab_k)
+                if key_str and key_str not in seen_order:
+                    seen_order.add(key_str)
+                    tab_order.append(key_str)
         return {
             "symmetry_enabled": bool(data.get("symmetry_enabled", False)),
             "symmetry_space": space,
@@ -495,6 +505,7 @@ def load_model_edit_prefs():
             "skip_weight_save": bool(data.get("skip_weight_save", False)),
             "dockable": bool(data.get("dockable", False)),
             "tab_visibility": tab_vis,
+            "tab_order": tab_order,
         }
     except Exception:
         return defaults
@@ -525,6 +536,15 @@ def save_model_edit_prefs(prefs):
             for tab_k, tab_v in prefs["tab_visibility"].items():
                 cleaned_tv[str(tab_k)] = bool(tab_v)
             data["tab_visibility"] = cleaned_tv
+        if "tab_order" in prefs and isinstance(prefs["tab_order"], (list, tuple)):
+            cleaned_order = []
+            seen_order = set()
+            for tab_k in prefs["tab_order"]:
+                key_str = str(tab_k)
+                if key_str and key_str not in seen_order:
+                    seen_order.add(key_str)
+                    cleaned_order.append(key_str)
+            data["tab_order"] = cleaned_order
     try:
         with open(_get_model_edit_prefs_path(), "w") as fp:
             json.dump(data, fp)

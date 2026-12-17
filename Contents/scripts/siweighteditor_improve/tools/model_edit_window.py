@@ -185,13 +185,13 @@ from .reference_weight.reference_weight_tab import ReferenceWeightTabMixin
 
 # 各タブの表示・非表示設定（True: 表示 / False: 非表示）
 TAB_VISIBILITY = {
-    "model_bone": True,      # モデル / ボーン修正
-    "pose_edit": True,       # ポーズモデル修正
-    "bind_mirror": True,     # バインド / ミラー＆コピー
-    "weight_analyzer": True, # 解析 / 保存ウェイト
-    "helper_bone": True,     # 補助ボーン
-    "joint_orient": True,    # ジョイント修正
-    "cleanup": True,         # メッシュ / シーンクリーンアップ
+    "model_bone": True,       # モデル / ボーン修正
+    "pose_edit": True,        # ポーズモデル修正
+    "cleanup": True,          # メッシュ / シーンクリーンアップ
+    "bind_mirror": True,      # バインド / ミラー＆コピー
+    "joint_orient": True,     # ジョイント修正
+    "helper_bone": True,      # 補助ボーン
+    "weight_analyzer": False, # 解析 / 保存ウェイト
 }
 
 
@@ -361,6 +361,8 @@ class ModelEditWindow(
         self._install_radius_selection_job()
         self._sync_radius_from_selection()
         self._sync_lra_from_selection()
+        if hasattr(self, "_update_joint_session_banner"):
+            self._update_joint_session_banner()
 
     def _init_ui(self, startup_splash=None):
         central = QWidget(self)
@@ -370,9 +372,12 @@ class ModelEditWindow(
         main_layout.setSpacing(6)
 
         self.tabs = QTabWidget(self)
+        self.tabs.setMovable(True)
         self._tab_order = []
+        self._default_tab_order = []
         self._tab_entries = {}
         self._tab_visibility = dict(TAB_VISIBILITY)
+        self._reordering_tabs = False
 
         tab_builders = [
             (
@@ -386,19 +391,14 @@ class ModelEditWindow(
                 lang.Lang(en="Pose Model Edit", ja=u"ポーズモデル修正").output(),
             ),
             (
+                "cleanup",
+                self._build_cleanup_tab,
+                lang.Lang(en="Mesh / Scene Cleanup", ja=u"メッシュ / シーンクリーンアップ").output(),
+            ),
+            (
                 "bind_mirror",
                 self._build_bind_mirror_tab,
                 lang.Lang(en="Bind / Mirror & Copy", ja=u"バインド / ミラー＆コピー").output(),
-            ),
-            (
-                "weight_analyzer",
-                self._build_weight_analyzer_tab,
-                lang.Lang(en="Analyze / Saved Weights", ja=u"解析 / 保存ウェイト").output(),
-            ),
-            (
-                "helper_bone",
-                self._build_helper_bone_tab,
-                lang.Lang(en="Helper Bone", ja=u"補助ボーン").output(),
             ),
             (
                 "joint_orient",
@@ -406,13 +406,23 @@ class ModelEditWindow(
                 lang.Lang(en="Joint Edit", ja=u"ジョイント修正").output(),
             ),
             (
-                "cleanup",
-                self._build_cleanup_tab,
-                lang.Lang(en="Mesh / Scene Cleanup", ja=u"メッシュ / シーンクリーンアップ").output(),
+                "helper_bone",
+                self._build_helper_bone_tab,
+                lang.Lang(en="Helper Bone", ja=u"補助ボーン").output(),
+            ),
+            (
+                "weight_analyzer",
+                self._build_weight_analyzer_tab,
+                lang.Lang(en="Analyze / Saved Weights", ja=u"解析 / 保存ウェイト").output(),
             ),
         ]
-        total_tabs = max(1, len(tab_builders))
-        for idx, (tab_key, builder_fn, label) in enumerate(tab_builders):
+        self._default_tab_order = [k for k, _fn, _lbl in tab_builders]
+        builder_map = {k: (fn, lbl) for k, fn, lbl in tab_builders}
+        resolved_order = self._resolve_initial_tab_order(self._default_tab_order)
+
+        total_tabs = max(1, len(resolved_order))
+        for idx, tab_key in enumerate(resolved_order):
+            builder_fn, label = builder_map[tab_key]
             step_ratio = 0.24 + (0.48 * float(idx) / float(total_tabs))
             _notify_startup_splash(
                 startup_splash,
@@ -439,6 +449,7 @@ class ModelEditWindow(
         tab_bar = self.tabs.tabBar()
         tab_bar.setContextMenuPolicy(Qt.CustomContextMenu)
         tab_bar.customContextMenuRequested.connect(self._on_tab_bar_context_menu)
+        tab_bar.tabMoved.connect(self._on_tab_moved)
 
         self._tab_visibility = self._resolve_initial_tab_visibility()
         self.apply_tab_visibility(self._tab_visibility)
@@ -465,14 +476,14 @@ class ModelEditWindow(
         self.tab_visibility_but.setToolTip(
             lang.Lang(
                 en=(
-                    "Show or hide individual tabs.\n"
-                    "You can also right-click any tab header to hide it.\n"
-                    "Settings are saved automatically."
+                    "Show or hide individual tabs, or reset tab order.\n"
+                    "Drag tab headers to reorder them, or right-click a tab header to hide it.\n"
+                    "Visibility and tab order are saved automatically."
                 ),
                 ja=(
                     u"必要なタブだけを表示し、不要なタブを非表示にできます。\n"
-                    u"各タブの見出しを右クリックして非表示にすることも可能です。\n"
-                    u"設定は自動保存され、次回起動時も引き継がれます。"
+                    u"タブの見出しをドラッグ＆ドロップで自由に並び替えでき、右クリックから非表示も可能です。\n"
+                    u"表示設定と並び順は自動保存され、次回起動時も引き継がれます。"
                 ),
             ).output()
         )
@@ -541,6 +552,15 @@ class ModelEditWindow(
             if (not hasattr(self.tabs, "isTabVisible")) or self.tabs.isTabVisible(idx):
                 self.tabs.setCurrentIndex(idx)
 
+    def jump_to_tab_by_key(self, tab_key):
+        """指定したタブへ切り替える（非表示設定になっていた場合は自動で再表示してからアクティブ化）。"""
+        if not tab_key or tab_key not in self._tab_entries:
+            return False
+        if not bool(self._tab_visibility.get(tab_key, True)):
+            self.set_user_tab_visible(tab_key, True)
+        self.select_tab_by_key(tab_key)
+        return self.get_current_tab_key() == tab_key
+
     def toggle_dockable(self):
         """Maya UI へのドッキング有効 / 無効を保存し、現在のタブを維持したまま安全に再表示する。"""
         new_dockable = bool(self.docking_but.isChecked())
@@ -572,6 +592,115 @@ class ModelEditWindow(
             _reopen()
         else:
             cmds.evalDeferred(_reopen)
+
+    def _resolve_initial_tab_order(self, default_keys):
+        """保存済みタブ順序と既定タブ一覧を安全にマージし、欠落・重複のない順序を返す。"""
+        valid_set = set(default_keys)
+        saved_order = load_model_edit_prefs().get("tab_order") or []
+        merged = []
+        seen = set()
+        if isinstance(saved_order, (list, tuple)):
+            for key in saved_order:
+                key_str = str(key)
+                if key_str in valid_set and key_str not in seen:
+                    seen.add(key_str)
+                    merged.append(key_str)
+        for key in default_keys:
+            if key not in seen:
+                seen.add(key)
+                merged.append(key)
+        return merged
+
+    def _sync_tab_order_from_widget(self):
+        """QTabWidget 上の現在のタブ配置から _tab_order を最新状態へ同期する。"""
+        if not hasattr(self, "tabs"):
+            return list(self._tab_order)
+        widget_to_key = {
+            entry["widget"]: key
+            for key, entry in self._tab_entries.items()
+            if entry.get("widget") is not None
+        }
+        present_order = []
+        for idx in range(self.tabs.count()):
+            w = self.tabs.widget(idx)
+            key = widget_to_key.get(w)
+            if key and key not in present_order:
+                present_order.append(key)
+
+        # PySide2 互換フォールバック等で一時的に外れている非表示タブがあれば順序を補完する
+        for key in self._tab_order:
+            if key not in present_order and key in self._tab_entries:
+                present_order.append(key)
+        for key in self._default_tab_order:
+            if key not in present_order and key in self._tab_entries:
+                present_order.append(key)
+
+        self._tab_order = present_order
+        return list(self._tab_order)
+
+    def _on_tab_moved(self, _from_index, _to_index):
+        """ユーザーがタブ見出しをドラッグ＆ドロップで並べ替えたときに順序を自動保存する。"""
+        if getattr(self, "_reordering_tabs", False):
+            return
+        new_order = self._sync_tab_order_from_widget()
+        save_model_edit_prefs({"tab_order": new_order})
+        self._set_status(
+            lang.Lang(
+                en="Tab order updated (saved).",
+                ja=u"タブの並び順を変更しました（設定を保存済み）。",
+            ).output(),
+            error=False,
+        )
+
+    def apply_tab_order(self, order_keys):
+        """指定したキー順序へタブ配置を再整列し、アクティブタブと表示状態を維持する。"""
+        if not hasattr(self, "tabs"):
+            return
+        valid_set = set(self._tab_entries.keys())
+        target_order = []
+        seen = set()
+        for key in (order_keys or []):
+            key_str = str(key)
+            if key_str in valid_set and key_str not in seen:
+                seen.add(key_str)
+                target_order.append(key_str)
+        for key in self._default_tab_order:
+            if key in valid_set and key not in seen:
+                seen.add(key)
+                target_order.append(key)
+
+        cur_tab_key = self.get_current_tab_key()
+        tab_bar = self.tabs.tabBar()
+        self._reordering_tabs = True
+        try:
+            target_idx = 0
+            for key in target_order:
+                widget = self._tab_entries[key]["widget"]
+                cur_idx = self.tabs.indexOf(widget)
+                if cur_idx < 0:
+                    continue
+                if cur_idx != target_idx:
+                    tab_bar.moveTab(cur_idx, target_idx)
+                target_idx += 1
+            self._tab_order = list(target_order)
+        finally:
+            self._reordering_tabs = False
+
+        self.apply_tab_visibility(self._tab_visibility)
+        if cur_tab_key:
+            self.select_tab_by_key(cur_tab_key)
+
+    def reset_user_tab_order(self):
+        """タブの並び順を既定順序へ戻して設定ファイルへ保存する。"""
+        self.apply_tab_order(self._default_tab_order)
+        save_model_edit_prefs({"tab_order": []})
+        self._set_status(
+            lang.Lang(
+                en="Tab order restored to default.",
+                ja=u"タブの並び順を既定の順序へ戻しました。",
+            ).output(),
+            error=False,
+        )
 
     def _resolve_initial_tab_visibility(self):
         """コード側の TAB_VISIBILITY と保存済みユーザー設定を合成し、最低 1 タブ表示を保証する。"""
@@ -662,13 +791,22 @@ class ModelEditWindow(
             )
 
         menu.addSeparator()
+        reset_order_act = menu.addAction(
+            lang.Lang(
+                en="Reset Tab Order to Default",
+                ja=u"並び順を既定へ戻す",
+            ).output()
+        )
+        reset_order_act.setEnabled(list(self._tab_order) != list(self._default_tab_order))
+        reset_order_act.triggered.connect(lambda _=False: self.reset_user_tab_order())
+
         reset_act = menu.addAction(
             lang.Lang(
                 en="Show All Tabs (Reset Default)",
                 ja=u"すべて表示（既定へ戻す）",
             ).output()
         )
-        reset_act.triggered.connect(self.reset_user_tab_visibility)
+        reset_act.triggered.connect(lambda _=False: self.reset_user_tab_visibility())
         return menu
 
     def _exec_popup_menu(self, menu, global_pos):
