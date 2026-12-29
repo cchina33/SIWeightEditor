@@ -21,24 +21,9 @@ _PICKER_HIGHLIGHT_JOINTS = set()
 
 _SCENE_CALLBACK_IDS = []
 _ACTIVE_WINDOW = None
+from ..helpers.dag import resolve_long_name_cached as _resolve_long_name_cached
+
 _SAVED_BEFORE_SAVE_FLAGS = (False, False, None, set())
-
-
-def _resolve_long_name_cached(node_name, cache):
-    """フルパス名をキャッシュ併用で解決し、不要な cmds.ls 呼び出しを避ける。"""
-    cached = cache.get(node_name)
-    if cached is not None:
-        return cached
-    if node_name.startswith("|"):
-        cache[node_name] = node_name
-        return node_name
-    try:
-        found = cmds.ls(node_name, long=True) or []
-        resolved = found[0] if found else node_name
-    except Exception:
-        resolved = node_name
-    cache[node_name] = resolved
-    return resolved
 
 
 def _resolve_existing_joint_long(joint_path):

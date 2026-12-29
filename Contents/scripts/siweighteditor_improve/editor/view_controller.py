@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""SIWeightEditor Improve のデータ読込・テーブル更新・選択連動・Keep Bone・サブウィンドウ連携 Mixin。"""
+"""SIWeightEditor Improve のデータ読込・テーブル更新・選択連動統合 Mixin。"""
 
 import copy
 import fnmatch
@@ -26,8 +26,37 @@ if state.PYTHON_VER >= 3:
     round = common.round_half_up
 
 
-class EditorViewControllerMixin(object):
-    """スキンデータ読み込み・テーブル選択連動・ビューポート強調・各ウィンドウ連携を提供する Mixin。"""
+try:
+    from importlib import reload as _reload
+except ImportError:
+    from imp import reload as _reload
+
+from . import view_search_filter
+from . import view_viewport_sync
+
+_reload(view_search_filter)
+_reload(view_viewport_sync)
+
+from .view_search_filter import EditorSearchFilterMixin
+from .view_viewport_sync import EditorViewportSyncMixin
+
+
+class EditorViewControllerMixin(EditorSearchFilterMixin, EditorViewportSyncMixin):
+    """スキンデータ読み込み・テーブル選択連動・表示行更新統合 Mixin。"""
+
+    weight_list = None
+    pre_hl_nodes = None
+    hl_nodes = None
+    pre_sel = None
+    pre_vtx_id_list = None
+    temp_vf_face_dict = None
+    temp_vf_vtx_dict = None
+    node_vertex_dict_dict = None
+    pre_node_vtx_dict = None
+    pre_show_dict = None
+    hilite_flag = False
+    all_influences = None
+    pre_current_vtx_dict = None
 
     def focus_vertex_from_header(self, pos):
         v_header = self.view_widget.verticalHeader()
@@ -36,57 +65,26 @@ class EditorViewControllerMixin(object):
             vtx_name = self.vtx_row_dict[row][5]
             cmds.viewFit(vtx_name, fitFactor=0.8)
 
-    #-----------------------------------------------------------
-    # セル選択解除（記憶中のボーン選択もクリア）
     def clear_selection(self):
         self.last_selected_influences = []
         self.sel_model.clearSelection()
         self._set_slider_and_spinbox_silent(0.0)
         self.update_quick_bind_button()
 
-    # ゼロセルの文字の色を変える
     def zero_cell_darken(self):
         state.ZERO_CELL_DARKEN = 210 - self.zero_darken.value()
         state.set_zero_cell_darken(state.ZERO_CELL_DARKEN)
         self.refresh_table_view()
-    
-    #お知らせをUIに表示する
+
     def set_message(self, msg='', error=True):
         self.msg_label.setText(msg)
         if error:
             qt.change_button_color(self.msg_label, textColor=[250, 128, 64])
         else:
             qt.change_button_color(self.msg_label, textColor=200)
-            
-    #お知らせを消す
+
     def reset_message(self):
         self.msg_label.setText('')
-        
-    search_joint_list = []
-    def search_joint(self, as_interractive=False):
-        debug_log('search_joint start interactive={0} text="{1}"'.format(as_interractive, self.search_line.text()))
-        if not self.interactive_but.isChecked() and as_interractive:
-            debug_log('search_joint skip interactive off')
-            return
-        if self.interactive_but.isChecked() and not as_interractive:
-            debug_log('search_joint skip waiting interactive')
-            return
-        if len(self.search_line.text().strip()) == 0:
-            self.search_joint_list = []
-        else:
-            self.search_joint_list = [name for name in self.search_line.text().split(' ') if name != '']
-        self._refresh_column_filter()
-
-    def on_filter_button_clicked(self):
-        """Filter ボタン切替時に現在の表示頂点を維持したまま列フィルタを再適用する。"""
-        self._refresh_column_filter(from_filter_button=True)
-
-    def _refresh_column_filter(self, from_filter_button=False):
-        """既に表示中の頂点データがあれば頂点構成を保ったままインフルエンス列のみ再構築する。"""
-        if getattr(self, 'pre_node_vtx_dict', None) and getattr(self, 'hl_nodes', None):
-            self.get_set_skin_weight(filter=True, from_filter_button=from_filter_button)
-        else:
-            self.get_set_skin_weight(cycle=True, from_filter_button=from_filter_button)
 
     def selection_has_polygon_target(self):
         selection = cmds.ls(sl=True, l=True) or []
@@ -117,329 +115,6 @@ class EditorViewControllerMixin(object):
                         pass
         debug_log('selection_has_polygon_target result=False')
         return False
-
-    @staticmethod
-    def _match_single_search_token(short_name, pattern):
-        """単一検索パターンとボーンのショートネームを照合する（=厳密一致・*ワイルドカード・部分一致対応）。"""
-        if not pattern:
-            return False
-        base_name = short_name.split(':')[-1]
-        short_upper = short_name.upper()
-        base_upper = base_name.upper()
-
-        # = またはダブルクォート囲みは厳密一致
-        exact = False
-        inner = pattern
-        if inner.startswith('='):
-            exact = True
-            inner = inner[1:]
-        elif len(inner) >= 2 and inner[0] == '"' and inner[-1] == '"':
-            exact = True
-            inner = inner[1:-1]
-        if not inner:
-            return False
-
-        inner_upper = inner.upper()
-        if exact:
-            return short_upper == inner_upper or base_upper == inner_upper
-        if '*' in inner_upper or '?' in inner_upper:
-            return fnmatch.fnmatchcase(short_upper, inner_upper) or fnmatch.fnmatchcase(base_upper, inner_upper)
-        return inner_upper in short_upper
-
-    def _match_influence_search(self, inf, query_tokens, require_positive=False):
-        """拡張検索クエリ（通常OR / +AND / -!除外 / =厳密一致 / *ワイルドカード）でインフルエンスを判定する。"""
-        if not query_tokens:
-            return not require_positive
-        short_name = inf.split('|')[-1]
-        or_tokens = []
-        and_tokens = []
-        not_tokens = []
-
-        for raw in query_tokens:
-            if not raw:
-                continue
-            if len(raw) > 1 and raw[0] in ('-', '!'):
-                not_tokens.append(raw[1:])
-            elif len(raw) > 1 and raw[0] == '+':
-                and_tokens.append(raw[1:])
-            else:
-                or_tokens.append(raw)
-
-        # 除外条件に該当すれば即対象外
-        for tok in not_tokens:
-            if self._match_single_search_token(short_name, tok):
-                return False
-
-        # 必須（AND）条件をすべて満たす必要がある
-        for tok in and_tokens:
-            if not self._match_single_search_token(short_name, tok):
-                return False
-
-        # Add モードでは除外条件だけのときに全ボーンが加算されないよう肯定条件を要求する
-        if require_positive and not or_tokens and not and_tokens:
-            return False
-
-        if or_tokens:
-            return any(self._match_single_search_token(short_name, tok) for tok in or_tokens)
-        return True
-
-    @staticmethod
-    def _flip_lr_in_token(token):
-        """検索トークン内の接頭辞（= / + / - / !）を保ったまま左右表記（L/R, Left/Right）を反転する。"""
-        prefix = ''
-        body = token
-        while body and body[0] in ('=', '+', '-', '!'):
-            prefix += body[0]
-            body = body[1:]
-        quote_wrapped = len(body) >= 2 and body[0] == '"' and body[-1] == '"'
-        if quote_wrapped:
-            body = body[1:-1]
-        if not body:
-            return token
-
-        # 単語境界や区切り文字単位で L⇔R / Left⇔Right を一時プレースホルダ経由で安全に反転
-        def _swap_word(match):
-            word = match.group(0)
-            lower = word.lower()
-            if lower == 'left':
-                if word.isupper():
-                    return 'RIGHT'
-                if word[0].isupper():
-                    return 'Right'
-                return 'right'
-            if lower == 'right':
-                if word.isupper():
-                    return 'LEFT'
-                if word[0].isupper():
-                    return 'Left'
-                return 'left'
-            if lower == 'l':
-                return 'R' if word.isupper() else 'r'
-            if lower == 'r':
-                return 'L' if word.isupper() else 'l'
-            return word
-
-        # キャメルケース含む Left⇔Right と区切り付き L⇔R を安全に反転
-        pattern = re.compile(
-            r'(?<=[a-z0-9_])(Left|Right)(?=[A-Z0-9_.]|$)'
-            r'|^(Left|Right)(?=[A-Z0-9_.]|$)'
-            r'|(?<![A-Za-z])(Left|Right|LEFT|RIGHT|left|right|L|R|l|r)(?![A-Za-z])'
-        )
-        flipped = pattern.sub(_swap_word, body)
-        if quote_wrapped:
-            flipped = '"' + flipped + '"'
-        return prefix + flipped
-
-    def flip_search_lr(self):
-        """検索欄の左右表記（L ⇔ R / Left ⇔ Right）をワンクリックで反転して再検索する。"""
-        raw_text = self.search_line.text().strip()
-        if not raw_text:
-            return
-        tokens = [t for t in raw_text.split(' ') if t]
-        flipped_tokens = [self._flip_lr_in_token(t) for t in tokens]
-        new_text = ' '.join(flipped_tokens)
-        if new_text == raw_text:
-            return
-        self.search_line.blockSignals(True)
-        self.search_line.setText(new_text)
-        self.search_line.blockSignals(False)
-        self.search_joint_list = flipped_tokens
-        self._refresh_column_filter()
-
-    def get_influence_weight_stats(self):
-        """現在表示中の頂点データからインフルエンスごとの最大ウェイト値と影響頂点数を集計する。"""
-        stats = {}
-        if not hasattr(self, 'vtx_row_dict') or not hasattr(self, '_data'):
-            return stats
-        for row, row_data in self.vtx_row_dict.items():
-            if row >= len(self._data):
-                continue
-            influences = row_data[2]
-            weights = self._data[row]
-            for inf, w in zip(influences, weights):
-                if w > 0.00001:
-                    entry = stats.get(inf)
-                    if entry is None:
-                        stats[inf] = {'max': float(w), 'count': 1}
-                    else:
-                        if w > entry['max']:
-                            entry['max'] = float(w)
-                        entry['count'] += 1
-        return stats
-
-    def _collect_bound_influences(self):
-        """現在対象となっているメッシュの全バインド済みインフルエンス一覧を返す。"""
-        if hasattr(self.store_skin_weight, 'all_influences') and self.store_skin_weight.all_influences:
-            return copy.copy(self.store_skin_weight.all_influences)
-        if self.all_influences:
-            return copy.copy(self.all_influences)
-        return []
-
-    def open_joint_search_dialog(self):
-        """非モーダルの Joints 検索ダイアログを開く（開いている場合は前面化して最新化）。"""
-        debug_log('open_joint_search_dialog start')
-        influences = self._collect_bound_influences()
-        if not influences:
-            self.get_set_skin_weight()
-            influences = self._collect_bound_influences()
-        if not influences:
-            debug_log('open_joint_search_dialog no influences')
-            self.set_message(msg='- No bound joints found -', error=True)
-            return
-
-        current_names = [name for name in self.search_line.text().split(' ') if name != '']
-        nearby_names = self.get_selected_joint_short_names()
-        weight_stats = self.get_influence_weight_stats()
-
-        win = getattr(self, 'joint_search_dialog', None)
-        if win is not None:
-            try:
-                if win.isVisible():
-                    win.update_data(
-                        influences,
-                        selected_names=current_names,
-                        nearby_names=nearby_names,
-                        weight_stats=weight_stats,
-                        preserve_selection=False,
-                    )
-                    win.raise_()
-                    win.activateWindow()
-                    return
-            except Exception:
-                self.joint_search_dialog = None
-
-        debug_log('open_joint_search_dialog show influences={0} nearby={1}'.format(len(influences), len(nearby_names)))
-        self.joint_search_dialog = JointSearchDialog(
-            influences,
-            selected_names=current_names,
-            nearby_names=nearby_names,
-            weight_stats=weight_stats,
-            parent=self,
-        )
-        self.joint_search_dialog.show()
-        self.joint_search_dialog.raise_()
-        self.joint_search_dialog.activateWindow()
-
-    def update_joint_search_dialog(self, force=False):
-        """Joints 検索ダイアログが開いている場合に一覧とウェイト統計をリアルタイム更新する。"""
-        win = getattr(self, 'joint_search_dialog', None)
-        if win is None:
-            return
-        try:
-            if not force and not win.isVisible():
-                return
-            influences = self._collect_bound_influences()
-            nearby_names = self.get_selected_joint_short_names()
-            weight_stats = self.get_influence_weight_stats()
-            win.update_data(
-                influences,
-                nearby_names=nearby_names,
-                weight_stats=weight_stats,
-                preserve_selection=True,
-            )
-        except Exception:
-            self.joint_search_dialog = None
-
-    def open_bone_picker_window(self):
-        """Anim Picker 風のボーンピッカー別ウィンドウを開く（開いていれば前面化して最新化）。"""
-        influences = self._collect_bound_influences()
-        if not influences:
-            self.get_set_skin_weight()
-            influences = self._collect_bound_influences()
-        if not influences:
-            self.set_message(msg='- No bound joints found -', error=True)
-            return
-
-        win = getattr(self, 'bone_picker_window', None)
-        if win is not None:
-            try:
-                if win.isVisible():
-                    win.refresh_from_editor(refresh_positions=True)
-                    win.raise_()
-                    win.activateWindow()
-                    return
-            except Exception:
-                self.bone_picker_window = None
-
-        self.bone_picker_window = bone_picker_window.BonePickerWindow(self, parent=qt.get_maya_window())
-        self.bone_picker_window.refresh_from_editor(refresh_positions=True)
-        self.bone_picker_window.show()
-        self.bone_picker_window.raise_()
-        self.bone_picker_window.activateWindow()
-
-    def update_bone_picker_window(self):
-        """ボーンピッカーが開いている場合に最新ウェイト統計・一覧へリアルタイム同期する。"""
-        win = getattr(self, 'bone_picker_window', None)
-        if win is None:
-            return
-        try:
-            if win.isVisible():
-                win.refresh_from_editor(refresh_positions=False)
-        except Exception:
-            self.bone_picker_window = None
-        
-    def get_selected_joint_short_names(self):
-        if not hasattr(self, 'selected_items') or not self.selected_items:
-            debug_log('get_selected_joint_short_names skip no selected_items')
-            return []
-        if not hasattr(self, 'vtx_row_dict') or not hasattr(self, 'weight_model'):
-            debug_log('get_selected_joint_short_names skip missing data')
-            return []
-        
-        joint_names = set()
-        selected_cells = [(item.row(), item.column()) for item in self.selected_items]
-        debug_log('get_selected_joint_short_names selected_cells={0}'.format(len(selected_cells)))
-        if len(set([row for row, column in selected_cells])) > 100:
-            debug_log('get_selected_joint_short_names skip over 100 rows')
-            return []
-        
-        for row, column in selected_cells:
-            if column is not None and 0 <= column < len(self.all_influences):
-                joint_names.add(self.all_influences[column].split('|')[-1])
-            if row not in self.vtx_row_dict:
-                continue
-            
-            row_data = self.vtx_row_dict[row]
-            influences = row_data[2]
-            if not hasattr(self.weight_model, '_data') or row >= len(self.weight_model._data):
-                continue
-            weight_list = self.weight_model._data[row]
-            for inf_id, weight_value in enumerate(weight_list):
-                if weight_value > 0.0001 and inf_id < len(influences):
-                    joint_names.add(influences[inf_id].split('|')[-1])
-        
-        debug_log('get_selected_joint_short_names result={0}'.format(len(joint_names)))
-        return sorted(joint_names, key=lambda name: name.upper())
-
-    def set_joint_names_to_search(self, joint_tokens):
-        """検索欄を指定ボーン一覧で上書きして即座にテーブルへ反映する。"""
-        tokens = [t for t in (joint_tokens or []) if t]
-        self.search_line.blockSignals(True)
-        self.search_line.setText(' '.join(tokens))
-        self.search_line.blockSignals(False)
-        self.search_joint_list = tokens
-        self._refresh_column_filter()
-        
-    def append_joint_names_to_search(self, joint_names):
-        debug_log('append_joint_names_to_search count={0}'.format(len(joint_names)))
-        if not joint_names:
-            return
-        current_names = [name for name in self.search_line.text().split(' ') if name != '']
-        for name in joint_names:
-            if name not in current_names:
-                current_names.append(name)
-        self.search_line.blockSignals(True)
-        self.search_line.setText(' '.join(current_names))
-        self.search_line.blockSignals(False)
-        self.search_joint_list = current_names
-        self._refresh_column_filter()
-        
-    def clear_search(self):
-        self.search_line.blockSignals(True)
-        self.search_line.setText('')
-        self.search_line.blockSignals(False)
-        self.search_joint_list = []
-        self._refresh_column_filter()
 
     def _capture_current_selected_cell_keys(self):
         """テーブル再構築前の選択セルを (ノード名, 頂点ID, インフルエンス名) リストとして取得する。"""
@@ -495,25 +170,9 @@ class EditorViewControllerMixin(object):
         if not self.lock_but.isChecked():
             self.get_set_skin_weight()
 
-    #UIに選択コンポーネントのバーテックスカラーを反映
-    weight_list = []
-    pre_hl_nodes = []
-    hl_nodes = None
-    pre_sel = None
-    pre_vtx_id_list = []
-    temp_vf_face_dict = {}
-    temp_vf_vtx_dict = {}
-    node_vertex_dict_dict = {}#頂点とIDの対応辞書のノードごとの辞書
-    pre_node_vtx_dict ={}
-    pre_show_dict = {}
-    hilite_flag = False
-    all_influences = []
-    pre_current_vtx_dict = {}
-    #@timer
-    #@prof.profileFunction()
     def get_set_skin_weight(self, node_vtx_dict=None, cycle=False, clear=False, filter=False, 
                                         show_dict=None, show_all=False, show_bad=False, undo=False,
-                                        from_filter_button=False):
+                                        from_filter_button=False, scan_only=False):
         if self.closed_flag:
             debug_log('get_set_skin_weight skip closed window')
             return
@@ -755,50 +414,176 @@ class EditorViewControllerMixin(object):
         self.mesh_rows.append(self.all_rows)#最後のメッシュの末尾探索のためにもう一個分メッシュ行を追加しておく
         
         self.counter.count('adjust weight data :')
-        
-        # 明示的に Filter ボタンを ON へ切り替えたときは、現在ウェイトが 0 の記憶ボーンを整理して 0 ウェイト列が隠れるようにする
-        if from_filter_button and self.filter_but.isChecked():
-            prev_kept = getattr(self, 'last_selected_influences', None) or []
-            if prev_kept:
-                self.last_selected_influences = [
-                    inf for inf in prev_kept
-                    if self.filter_weight_dict.get(inf, 0.0) > 1e-12
+
+        self.child_bone_influences = set()
+        self.leak_cell_keys = set()
+        leak_mode_active = bool(
+            getattr(self, 'leak_filter', False)
+            and hasattr(self, 'leak_filter_but')
+            and self.leak_filter_but.isChecked()
+            and not clear
+            and not scan_only
+        )
+        leak_summary = None
+
+        if leak_mode_active:
+            leak_rows, leak_infs, leak_cell_keys = self._detect_unwanted_weight_cells()
+            self.leak_cell_keys = leak_cell_keys
+
+            new_data = []
+            new_v_header = []
+            new_mesh_rows = []
+            new_vtx_row_dict = {}
+            new_all_editable = set()
+            new_under = set()
+            new_over = set()
+            new_inf_lim_dict = {}
+            new_inf_lim_rows = set()
+            new_lock_data_dict = {}
+            row_idx = 0
+
+            for m_pos in range(len(self.mesh_rows) - 1):
+                m_start = self.mesh_rows[m_pos]
+                m_end = self.mesh_rows[m_pos + 1]
+                kept_vtx_rows = [r for r in range(m_start + 1, m_end) if r in leak_rows]
+                if not kept_vtx_rows:
+                    continue
+                new_mesh_rows.append(row_idx)
+                new_data.append(self._data[m_start])
+                new_v_header.append(self.v_header_list[m_start])
+                row_idx += 1
+                for old_r in kept_vtx_rows:
+                    new_data.append(self._data[old_r])
+                    new_v_header.append(self.v_header_list[old_r])
+                    new_vtx_row_dict[row_idx] = self.vtx_row_dict[old_r]
+                    new_all_editable.add(row_idx)
+                    if old_r in self.under_weight_rows:
+                        new_under.add(row_idx)
+                    if old_r in self.over_weight_rows:
+                        new_over.add(row_idx)
+                    if old_r in self.over_influence_limit_dict:
+                        new_inf_lim_dict[row_idx] = self.over_influence_limit_dict[old_r]
+                    if old_r in self.over_influence_limit_rows:
+                        new_inf_lim_rows.add(row_idx)
+                    if old_r in self.lock_data_dict:
+                        new_lock_data_dict[row_idx] = self.lock_data_dict[old_r]
+                    row_idx += 1
+
+            new_mesh_rows.append(row_idx)
+            self._data = new_data
+            self.v_header_list = new_v_header
+            self.mesh_rows = new_mesh_rows
+            self.vtx_row_dict = new_vtx_row_dict
+            self.all_editable_rows = new_all_editable
+            self.under_weight_rows = new_under
+            self.over_weight_rows = new_over
+            self.over_influence_limit_dict = new_inf_lim_dict
+            self.over_influence_limit_rows = new_inf_lim_rows
+            self.lock_data_dict = new_lock_data_dict
+            self.all_rows = row_idx
+            self.all_influences = sorted(leak_infs)
+
+            # サーチ文字・左右チップが併用されている場合は不要ボーン列に対しても絞り込みを適用する
+            if self.search_joint_list and self.search_but_group.checkedId() == 0:
+                self.all_influences = [
+                    inf for inf in self.all_influences
+                    if self._match_influence_search(inf, self.search_joint_list, require_positive=False)
+                ]
+            side_filter = getattr(self, 'search_side_filter', 'ALL')
+            if side_filter in ('L', 'R', 'C') and self.all_influences:
+                from ..helpers.naming import detect_bone_side
+                self.all_influences = [
+                    inf for inf in self.all_influences
+                    if detect_bone_side(inf) == side_filter
+                ]
+            leak_summary = (len(self.all_editable_rows), len(self.all_influences))
+        else:
+            # 明示的に Filter ボタンを ON へ切り替えたときは、現在ウェイトが 0 の記憶ボーンを整理して 0 ウェイト列が隠れるようにする
+            if from_filter_button and self.filter_but.isChecked():
+                prev_kept = getattr(self, 'last_selected_influences', None) or []
+                if prev_kept:
+                    self.last_selected_influences = [
+                        inf for inf in prev_kept
+                        if self.filter_weight_dict.get(inf, 0.0) > 1e-12
+                    ]
+
+            # Keep Bone が有効なら記憶中のボーンがバインド済みである限り列候補へ残す
+            keep_bone_enabled = hasattr(self, 'keep_bone_but') and self.keep_bone_but.isChecked()
+            kept_inf_set = set(getattr(self, 'last_selected_influences', [])) if keep_bone_enabled else set()
+            bound_infs = set()
+            if hasattr(self, 'influences_dict') and self.hl_nodes:
+                for node in self.hl_nodes:
+                    bound_infs.update(self.influences_dict.get(node, []))
+            if kept_inf_set and bound_infs:
+                for inf in kept_inf_set:
+                    if inf in bound_infs and inf not in self.all_influences:
+                        self.all_influences.append(inf)
+                self.all_influences.sort()
+
+            # 表示中のインフルエンスの合計が0ならフィルターする（別メッシュ専属の未集計ボーンや丸め誤差も除外する）
+            if self.filter_but.isChecked():
+                use_add_search = bool(self.search_joint_list and self.search_but_group.checkedId() == 1)
+                filtered_influences = []
+                for inf in self.all_influences:
+                    if inf in kept_inf_set:
+                        filtered_influences.append(inf)
+                        continue
+                    # フィルター対象でも Add 検索条件に一致する場合は表示を残す
+                    if use_add_search and self._match_influence_search(inf, self.search_joint_list, require_positive=True):
+                        filtered_influences.append(inf)
+                        continue
+                    if self.filter_weight_dict.get(inf, 0.0) > 1e-12:
+                        filtered_influences.append(inf)
+                self.all_influences = filtered_influences
+                            
+            # サーチ文字リストがあれば拡張クエリでフィルタする（Refine モード）
+            if self.search_joint_list and self.search_but_group.checkedId() == 0:
+                self.all_influences = [
+                    inf for inf in self.all_influences
+                    if self._match_influence_search(inf, self.search_joint_list, require_positive=False)
                 ]
 
-        # Keep Bone が有効なら記憶中のボーンがバインド済みである限り列候補へ残す
-        keep_bone_enabled = hasattr(self, 'keep_bone_but') and self.keep_bone_but.isChecked()
-        kept_inf_set = set(getattr(self, 'last_selected_influences', [])) if keep_bone_enabled else set()
-        if kept_inf_set and hasattr(self, 'influences_dict') and self.hl_nodes:
-            bound_infs = set()
-            for node in self.hl_nodes:
-                bound_infs.update(self.influences_dict.get(node, []))
-            for inf in kept_inf_set:
-                if inf in bound_infs and inf not in self.all_influences:
-                    self.all_influences.append(inf)
-            self.all_influences.sort()
+            # 左右サイドチップ（All / L / R / C）が選択されている場合は対象サイドのボーンのみ表示する
+            side_filter = getattr(self, 'search_side_filter', 'ALL')
+            if side_filter in ('L', 'R', 'C') and self.all_influences:
+                from ..helpers.naming import detect_bone_side
+                self.all_influences = [
+                    inf for inf in self.all_influences
+                    if detect_bone_side(inf) == side_filter
+                ]
 
-        # 表示中のインフルエンスの合計が0ならフィルターする（別メッシュ専属の未集計ボーンや丸め誤差も除外する）
-        if self.filter_but.isChecked():
-            use_add_search = bool(self.search_joint_list and self.search_but_group.checkedId() == 1)
-            filtered_influences = []
-            for inf in self.all_influences:
-                if inf in kept_inf_set:
-                    filtered_influences.append(inf)
-                    continue
-                # フィルター対象でも Add 検索条件に一致する場合は表示を残す
-                if use_add_search and self._match_influence_search(inf, self.search_joint_list, require_positive=True):
-                    filtered_influences.append(inf)
-                    continue
-                if self.filter_weight_dict.get(inf, 0.0) > 1e-12:
-                    filtered_influences.append(inf)
-            self.all_influences = filtered_influences
-                        
-        # サーチ文字リストがあれば拡張クエリでフィルタする（Refine モード）
-        if self.search_joint_list and self.search_but_group.checkedId() == 0:
-            self.all_influences = [
-                inf for inf in self.all_influences
-                if self._match_influence_search(inf, self.search_joint_list, require_positive=False)
-            ]
+            # 子ボーン控えめ表示が有効なら、調整中ボーンの子孫を指定個数ぶん補助列として右端へ追加する
+            if (
+                getattr(self, 'show_child_bones', False)
+                and not clear
+                and not scan_only
+                and bound_infs
+            ):
+                weight_sums = dict(self.filter_weight_dict)
+                if not weight_sums and self.vtx_row_dict:
+                    for row_i, r_info in self.vtx_row_dict.items():
+                        if row_i >= len(self._data):
+                            continue
+                        for inf_name, w_val in zip(r_info[2], self._data[row_i]):
+                            if w_val > 1e-12:
+                                weight_sums[inf_name] = weight_sums.get(inf_name, 0.0) + float(w_val)
+
+                weighted_seeds = [
+                    inf for inf, total_w in sorted(weight_sums.items(), key=lambda kv: kv[1], reverse=True)
+                    if total_w > 1e-12 and inf in bound_infs
+                ]
+                seed_infs = []
+                for inf in (getattr(self, 'last_selected_influences', None) or []):
+                    if inf in bound_infs and inf not in seed_infs:
+                        seed_infs.append(inf)
+                for inf in weighted_seeds:
+                    if inf not in seed_infs:
+                        seed_infs.append(inf)
+
+                child_pairs = self._collect_display_child_bones(seed_infs, bound_infs, set(self.all_influences))
+                for child_inf, _parent_inf in child_pairs:
+                    self.all_influences.append(child_inf)
+                    self.child_bone_influences.add(child_inf)
         
         self.node_influence_id_list_dict = {}#カラム抜けを回避するためのノードごとのリスト辞書
         for node in self.hl_nodes:          
@@ -842,6 +627,8 @@ class EditorViewControllerMixin(object):
         except Exception as e:
             pass
             #print('{}'.format(e), 'in get set' )
+        if scan_only:
+            return
         try:#都度メモリをきれいに
             self.weight_model.deleteLater()
             del self.weight_model
@@ -858,7 +645,7 @@ class EditorViewControllerMixin(object):
             debug_log('get_set_skin_weight before TableModel rows={0} influences={1}'.format(len(self._data), len(self.all_influences)))
             self.weight_model = TableModel(self._data, self.view_widget, self.mesh_rows, 
                                             self.all_influences, self.v_header_list, self.inf_color_list)
-        except:
+        except Exception:
             debug_log('get_set_skin_weight TableModel exception')
             return
         self.weight_model.over_influence_limit_dict = self.over_influence_limit_dict
@@ -867,6 +654,20 @@ class EditorViewControllerMixin(object):
         self.weight_model.over_influence_limit_rows = self.over_influence_limit_rows
         self.weight_model.norm = self.norm_but.isChecked()#ノーマル状態かどうかを渡しておく
         self.weight_model.weight_lock_cells = self.weight_lock_data#ロック状態を渡す
+        self.weight_model.child_bone_columns = {
+            self.inf_column_dict[inf]
+            for inf in (getattr(self, 'child_bone_influences', None) or ())
+            if inf in self.inf_column_dict
+        }
+        leak_cells = set()
+        if leak_mode_active and self.leak_cell_keys:
+            for r_idx, r_info in self.vtx_row_dict.items():
+                r_node = r_info[6]
+                r_vid = r_info[0]
+                for inf_name, col_idx in self.inf_column_dict.items():
+                    if (r_node, r_vid, inf_name) in self.leak_cell_keys:
+                        leak_cells.add((r_idx, col_idx))
+        self.weight_model.leak_cells = leak_cells
         
         self.counter.count('setup ui model :')
             
@@ -909,8 +710,25 @@ class EditorViewControllerMixin(object):
             self.update_bone_remap_window()
         self.update_joint_search_dialog()
         self.update_bone_picker_window()
-        
-        
+        if leak_summary is not None:
+            v_cnt, b_cnt = leak_summary
+            if v_cnt > 0 and b_cnt > 0:
+                self.set_message(
+                    msg=lang.Lang(
+                        en='- Leaked Weights : {0} verts / {1} bones ({2} cells) -',
+                        ja=u'- 不要ウェイト検出 : {0} 頂点 / {1} ボーン ({2} セル) -',
+                    ).output().format(v_cnt, b_cnt, len(leak_cells)),
+                    error=True,
+                )
+            else:
+                self.set_message(
+                    msg=lang.Lang(
+                        en='- No unwanted / leaked weights found -',
+                        ja=u'- 選択頂点に不要（巻き込み）ウェイトは見つかりませんでした -',
+                    ).output(),
+                    error=False,
+                )
+
     def _clear_hilite_flag(self):
         """遅延イベント処理後に残存した内部選択ガードフラグを安全に解除する。"""
         self.hilite_flag = False
@@ -937,9 +755,6 @@ class EditorViewControllerMixin(object):
                 except Exception:
                     self.hilite_flag = False
 
-    #セルの選択変更があった場合に現在の選択セルを格納する
-    #@timer
-    #@prof.profileFunction()
     def cell_changed(self, selected, deselected):
         if self.closed_flag:
             debug_log('cell_changed skip closed window')
@@ -1005,590 +820,7 @@ class EditorViewControllerMixin(object):
         self.update_joint_search_dialog()
         self.update_bone_picker_window()
         debug_log('cell_changed end')
-        
-    @timer
-    def hilite_vertices(self):
-        with qt.suspend_undo():
-            self.counter.reset()
 
-            vertices = []
-            selected_item = self.sel_model.currentIndex()
-            if not selected_item:
-                return
-
-            rows = sorted(set([item.row() for item in self.selected_items if item.row() in self.vtx_row_dict]))
-            if rows:
-                # 高速選択するために頂点番号の連続範囲を vtx[a:b] 形式へ圧縮する
-                pre_vid = None
-                pre_node = None
-                vtx_connection = []
-                for r in rows:
-                    node = self.vtx_row_dict[r][6]
-                    vid = self.vtx_row_dict[r][0]
-                    if pre_node is None:
-                        pre_node = node
-                        pre_vid = vid
-                        vtx_connection = [vid]
-                        continue
-                    if pre_node == node and pre_vid == vid - 1:
-                        pre_vid = vid
-                        vtx_connection.append(vid)
-                        continue
-                    vertices.append('{0}.vtx[{1}:{2}]'.format(pre_node, vtx_connection[0], vtx_connection[-1]))
-                    pre_node = node
-                    pre_vid = vid
-                    vtx_connection = [vid]
-                if pre_node is not None and vtx_connection:
-                    vertices.append('{0}.vtx[{1}:{2}]'.format(pre_node, vtx_connection[0], vtx_connection[-1]))
-
-            self.counter.count(string='get cell vtx :')
-
-            orig_sel = self.original_selection or []
-            def _do_hilite_select():
-                if not vertices:
-                    if orig_sel:
-                        cmds.select(orig_sel, r=True)
-                else:
-                    if cmds.selectMode(q=True, o=True):
-                        cmds.select(vertices + orig_sel, r=True)
-                    else:
-                        cmds.select(vertices, r=True)
-            self._run_internal_selection(_do_hilite_select)
-
-            self.counter.count(string='select vtx :')
-            self.counter.lap_print(print_flag=state.COUNTER_PRINT)
-
-    # ハイライトボタン押された時に選択反映するスロット
-    def reset_hilite(self, force_reset=False):
-        with qt.suspend_undo():
-            if not self.highlite_but.isChecked() or force_reset:
-                def _do_reset_select():
-                    cmds.select(cl=True)
-                    if self.original_selection:
-                        cmds.select(self.original_selection, r=True)
-                self._run_internal_selection(_do_reset_select)
-            else:
-                self.cell_changed(self.selected_items, None)
-            
-    def hilite_joints(self):
-        """Joint Hilite を最新状態へ更新する。"""
-        joint_display_helper.update_joint_hilite(self, maya_ver=MAYA_VER)
-
-    def reset_joint_hl(self):
-        """Joint Hilite ボタンの ON/OFF に応じてボーン色を更新または復元する（Remap ハイライトは維持）。"""
-        self.joint_hilite = self.joint_hl_but.isChecked()
-        joint_display_helper.update_joint_hilite(self, maya_ver=MAYA_VER)
-
-    def disable_joint_override(self):
-        """退避していた元のジョイントカラー設定をすべて復元する。"""
-        joint_display_helper.restore_joint_colors(keep_remap=True)
-
-    def _set_joint_hilite_mode(self, mode):
-        """Joint Hilite の表示モードを切り替える。"""
-        self.joint_hilite_mode = mode
-        if self.joint_hl_but.isChecked():
-            joint_display_helper.update_joint_hilite(self, maya_ver=MAYA_VER)
-
-    def pop_joint_hilite_menu(self):
-        """Joint Hilite ボタン右クリック時のモード切替メニューを表示する。"""
-        menu = QMenu(self)
-        mode_group = QActionGroup(menu)
-        mode_group.setExclusive(True)
-        current_mode = getattr(self, 'joint_hilite_mode', 'heatmap')
-
-        heat_act = menu.addAction(
-            lang.Lang(en='Mode: Vertex Weight Heatmap', ja=u'モード：頂点ウェイト・ヒートマップ').output()
-        )
-        heat_act.setCheckable(True)
-        heat_act.setChecked(current_mode != 'selected')
-        heat_act.triggered.connect(lambda: self._set_joint_hilite_mode('heatmap'))
-        mode_group.addAction(heat_act)
-
-        sel_act = menu.addAction(
-            lang.Lang(en='Mode: Selected Column Only', ja=u'モード：選択列のボーンのみ強調').output()
-        )
-        sel_act.setCheckable(True)
-        sel_act.setChecked(current_mode == 'selected')
-        sel_act.triggered.connect(lambda: self._set_joint_hilite_mode('selected'))
-        mode_group.addAction(sel_act)
-
-        exec_func = getattr(menu, 'exec_', None) or getattr(menu, 'exec')
-        exec_func(QCursor.pos())
-
-    def restore_used_joint_visibility(self):
-        """退避していたジョイントの drawStyle 設定をすべて復元する。"""
-        joint_display_helper.restore_used_joints()
-
-    def update_used_joint_visibility(self):
-        """Used Joints（.drawStyle ピンポイント表示）を最新状態へ更新する。"""
-        self.used_joints = self.used_joint_vis_but.isChecked()
-        joint_display_helper.update_used_joints(self)
-
-    def _set_used_joints_mode(self, mode):
-        """Used Joints の表示範囲モードを切り替える。"""
-        self.used_joints_mode = mode
-        if self.used_joint_vis_but.isChecked():
-            joint_display_helper.update_used_joints(self)
-
-    def pop_used_joints_menu(self):
-        """Used Joints ボタン右クリック時の表示範囲切替メニューを表示する。"""
-        menu = QMenu(self)
-        mode_group = QActionGroup(menu)
-        mode_group.setExclusive(True)
-        current_mode = getattr(self, 'used_joints_mode', 'exact')
-
-        exact_act = menu.addAction(
-            lang.Lang(en='Show: Used Bones Only', ja=u'表示範囲：使用ボーンのみ').output()
-        )
-        exact_act.setCheckable(True)
-        exact_act.setChecked(current_mode != 'with_children')
-        exact_act.triggered.connect(lambda: self._set_used_joints_mode('exact'))
-        mode_group.addAction(exact_act)
-
-        child_act = menu.addAction(
-            lang.Lang(en='Show: Keep Bone Shape (+Direct Children)', ja=u'表示範囲：骨形状維持（直下の子1階層を含む）').output()
-        )
-        child_act.setCheckable(True)
-        child_act.setChecked(current_mode == 'with_children')
-        child_act.triggered.connect(lambda: self._set_used_joints_mode('with_children'))
-        mode_group.addAction(child_act)
-
-        exec_func = getattr(menu, 'exec_', None) or getattr(menu, 'exec')
-        exec_func(QCursor.pos())
-
-    def toggle_bone_visualizer(self):
-        """3D ビューポート上のウェイトボーン視覚化の ON/OFF を切り替える。"""
-        self.bone_vis = self.bone_vis_but.isChecked()
-        self.update_bone_visualizer()
-
-    def _set_bone_vis_option(self, key, value):
-        """ボーン視覚化の表示オプションを更新して即座に再描画する。"""
-        setattr(self, key, value)
-        bone_visualizer.set_options(
-            show_lines=getattr(self, 'bone_vis_lines', True),
-            show_labels=getattr(self, 'bone_vis_labels', True),
-            dashed_tiny=getattr(self, 'bone_vis_dashed_tiny', True),
-            aggregate_mode=getattr(self, 'bone_vis_mode', 'avg'),
-        )
-        self.update_bone_visualizer()
-
-    def pop_bone_vis_menu(self):
-        """Bone Vis ボタン右クリック時のオプションメニューを表示する。"""
-        menu = QMenu(self)
-
-        lines_act = menu.addAction(lang.Lang(en='Show Lines', ja=u'接続ラインを表示').output())
-        lines_act.setCheckable(True)
-        lines_act.setChecked(getattr(self, 'bone_vis_lines', True))
-        lines_act.triggered.connect(lambda checked: self._set_bone_vis_option('bone_vis_lines', checked))
-
-        labels_act = menu.addAction(lang.Lang(en='Show Labels', ja=u'ボーン名・ウェイト値ラベルを表示').output())
-        labels_act.setCheckable(True)
-        labels_act.setChecked(getattr(self, 'bone_vis_labels', True))
-        labels_act.triggered.connect(lambda checked: self._set_bone_vis_option('bone_vis_labels', checked))
-
-        tiny_act = menu.addAction(lang.Lang(en='Dashed Tiny Weights (<5%)', ja=u'微小ウェイト（5%未満）を破線で強調').output())
-        tiny_act.setCheckable(True)
-        tiny_act.setChecked(getattr(self, 'bone_vis_dashed_tiny', True))
-        tiny_act.triggered.connect(lambda checked: self._set_bone_vis_option('bone_vis_dashed_tiny', checked))
-
-        menu.addSeparator()
-
-        mode_group = QActionGroup(menu)
-        mode_group.setExclusive(True)
-        current_mode = getattr(self, 'bone_vis_mode', 'avg')
-
-        avg_act = menu.addAction(lang.Lang(en='Multi-Vertex Mode: Average', ja=u'複数頂点時：平均ウェイト').output())
-        avg_act.setCheckable(True)
-        avg_act.setChecked(current_mode != 'max')
-        avg_act.triggered.connect(lambda: self._set_bone_vis_option('bone_vis_mode', 'avg'))
-        mode_group.addAction(avg_act)
-
-        max_act = menu.addAction(lang.Lang(en='Multi-Vertex Mode: Max', ja=u'複数頂点時：最大ウェイト').output())
-        max_act.setCheckable(True)
-        max_act.setChecked(current_mode == 'max')
-        max_act.triggered.connect(lambda: self._set_bone_vis_option('bone_vis_mode', 'max'))
-        mode_group.addAction(max_act)
-
-        exec_func = getattr(menu, 'exec_', None) or getattr(menu, 'exec')
-        exec_func(QCursor.pos())
-
-    def update_bone_visualizer(self, clear=False):
-        """現在の頂点選択・セル選択・ウェイト値をもとに 3D ボーン視覚化を更新する。"""
-        if not hasattr(self, 'bone_vis_but'):
-            return
-        if clear:
-            bone_visualizer.clear_state(delete_node=not self.bone_vis_but.isChecked())
-            return
-        bone_visualizer.set_options(
-            show_lines=getattr(self, 'bone_vis_lines', True),
-            show_labels=getattr(self, 'bone_vis_labels', True),
-            dashed_tiny=getattr(self, 'bone_vis_dashed_tiny', True),
-            aggregate_mode=getattr(self, 'bone_vis_mode', 'avg'),
-        )
-        bone_visualizer.update_from_window(
-            self,
-            max_weight=state.MAXIMUM_WEIGHT,
-            decimals=state.FLOAT_DECIMALS,
-        )
-
-    def open_bone_remap_window(self):
-        """ボーン付け替え（ウェイト移動）専用ウィンドウを開く。"""
-        win = getattr(self, 'bone_remap_window', None)
-        if win is not None:
-            try:
-                if win.isVisible():
-                    win.refresh_from_editor(max_weight=state.MAXIMUM_WEIGHT, decimals=state.FLOAT_DECIMALS)
-                    win.raise_()
-                    win.activateWindow()
-                    return
-            except Exception:
-                self.bone_remap_window = None
-
-        self.bone_remap_window = bone_remap_window.BoneRemapWindow(self)
-        self.bone_remap_window.refresh_from_editor(max_weight=state.MAXIMUM_WEIGHT, decimals=state.FLOAT_DECIMALS)
-        self.bone_remap_window.show()
-        self.bone_remap_window.raise_()
-        self.bone_remap_window.activateWindow()
-
-    def update_bone_remap_window(self):
-        """ボーン付け替えウィンドウが開いている場合に表示をリアルタイム更新する。"""
-        win = getattr(self, 'bone_remap_window', None)
-        if win is None:
-            return
-        try:
-            if win.isVisible():
-                win.refresh_from_editor(max_weight=state.MAXIMUM_WEIGHT, decimals=state.FLOAT_DECIMALS)
-        except Exception:
-            self.bone_remap_window = None
-
-    def open_model_edit_window(self):
-        """簡易モデリング修正（ウェイト保護・補間復元）ウィンドウを開く。"""
-        win = model_edit_window.get_active_model_edit_window() or getattr(self, 'model_edit_window', None)
-        if win is not None:
-            try:
-                is_alive = (not hasattr(qt, 'shiboken')) or qt.shiboken.isValid(win)
-                if is_alive and (not getattr(win, '_closed_flag', False)):
-                    win.editor = self
-                    self.model_edit_window = win
-                    win.reload_record_list()
-                    if hasattr(win, 'reload_pose_record_list'):
-                        win.reload_pose_record_list()
-                    ws_ctrl = getattr(win, 'WORKSPACE_CONTROL_NAME', '')
-                    if getattr(win, '_is_workspace_docked', False) and ws_ctrl and cmds.workspaceControl(ws_ctrl, exists=True):
-                        cmds.workspaceControl(ws_ctrl, edit=True, restore=True)
-                    else:
-                        win.show()
-                    win.raise_()
-                    win.activateWindow()
-                    return
-            except Exception:
-                self.model_edit_window = None
-
-        splash = None
-        try:
-            splash_cls = getattr(model_edit_window, 'ToolboxStartupSplash', None)
-            if splash_cls is not None:
-                splash = splash_cls(parent=self)
-                splash.open_splash(
-                    lang.Lang(
-                        en='Loading toolbox modules...',
-                        ja=u'モジュールを読み込み中...',
-                    ).output()
-                )
-                splash.update_step(0.08)
-        except Exception:
-            splash = None
-
-        try:
-            try:
-                try:
-                    from importlib import reload as _reload
-                except ImportError:
-                    from imp import reload as _reload
-                _reload(model_edit_window)
-            except Exception:
-                pass
-
-            if splash is not None:
-                splash.update_step(
-                    0.18,
-                    lang.Lang(
-                        en='Initializing toolbox window...',
-                        ja=u'ウィンドウを準備中...',
-                    ).output(),
-                )
-
-            self.model_edit_window = model_edit_window.show_model_edit_window(
-                editor_window=self,
-                startup_splash=splash,
-            )
-        finally:
-            if splash is not None:
-                try:
-                    splash.finish_and_close()
-                except Exception:
-                    pass
-
-    def toggle_keep_bone(self):
-        """Keep Bone の ON/OFF 切替時に記憶状態と表示を更新する。"""
-        self.keep_bone = self.keep_bone_but.isChecked()
-        if not self.keep_bone:
-            self.last_selected_influences = []
-            self.update_quick_bind_button()
-            if self.filter_but.isChecked():
-                self.get_set_skin_weight(filter=True)
-        else:
-            if getattr(self, 'selected_items', None):
-                sel_cols = sorted(set(item.column() for item in self.selected_items))
-                self.last_selected_influences = [
-                    self.all_influences[c]
-                    for c in sel_cols
-                    if 0 <= c < len(self.all_influences)
-                ]
-            self.update_quick_bind_button()
-
-    def restore_kept_bone_selection(self):
-        """直前に選択していたボーン列を新しい頂点行に対して自動選択する。"""
-        if not hasattr(self, 'keep_bone_but') or not self.keep_bone_but.isChecked():
-            return False
-        kept_infs = getattr(self, 'last_selected_influences', None) or []
-        if not kept_infs or not getattr(self, 'all_editable_rows', None):
-            return False
-        if not hasattr(self, 'inf_column_dict') or not hasattr(self, 'sel_model'):
-            return False
-
-        target_cols = [
-            self.inf_column_dict[inf]
-            for inf in kept_infs
-            if inf in self.inf_column_dict
-        ]
-        if not target_cols:
-            return False
-
-        editable_rows = sorted(self.all_editable_rows)
-        selection = QItemSelection()
-        first_valid_index = None
-
-        for col in target_cols:
-            # 連続する行範囲ごとにまとめて QItemSelection へ追加して高速化する
-            range_start = None
-            range_end = None
-            for row in editable_rows:
-                node = self.vtx_row_dict[row][6]
-                inf_id_list = self.node_influence_id_list_dict.get(node)
-                if not inf_id_list or col >= len(inf_id_list) or inf_id_list[col] is None:
-                    if range_start is not None:
-                        top_idx = self.weight_model.index(range_start, col)
-                        bot_idx = self.weight_model.index(range_end, col)
-                        selection.select(top_idx, bot_idx)
-                        if first_valid_index is None:
-                            first_valid_index = top_idx
-                        range_start = None
-                        range_end = None
-                    continue
-                if range_start is None:
-                    range_start = row
-                    range_end = row
-                elif row == range_end + 1:
-                    range_end = row
-                else:
-                    top_idx = self.weight_model.index(range_start, col)
-                    bot_idx = self.weight_model.index(range_end, col)
-                    selection.select(top_idx, bot_idx)
-                    if first_valid_index is None:
-                        first_valid_index = top_idx
-                    range_start = row
-                    range_end = row
-            if range_start is not None:
-                top_idx = self.weight_model.index(range_start, col)
-                bot_idx = self.weight_model.index(range_end, col)
-                selection.select(top_idx, bot_idx)
-                if first_valid_index is None:
-                    first_valid_index = top_idx
-
-        if selection.isEmpty() or first_valid_index is None:
-            return False
-
-        self._restoring_bone_selection = True
-        try:
-            self.sel_model.setCurrentIndex(first_valid_index, QItemSelectionModel.NoUpdate)
-            self.sel_model.select(selection, QItemSelectionModel.ClearAndSelect)
-        finally:
-            self._restoring_bone_selection = False
-        return True
-
-    def _get_missing_kept_influences(self):
-        """記憶中ボーンのうち現在の対象メッシュに未バインドのものを返す。"""
-        if not hasattr(self, 'keep_bone_but') or not self.keep_bone_but.isChecked():
-            return []
-        kept_infs = getattr(self, 'last_selected_influences', None) or []
-        hl_nodes = getattr(self, 'hl_nodes', None) or []
-        influences_dict = getattr(self, 'influences_dict', None) or {}
-        if not kept_infs or not hl_nodes:
-            return []
-
-        missing = []
-        for inf in kept_infs:
-            if not cmds.objExists(inf):
-                continue
-            for node in hl_nodes:
-                if inf not in influences_dict.get(node, []):
-                    missing.append(inf)
-                    break
-        return missing
-
-    def update_quick_bind_button(self):
-        """未バインドの記憶ボーンがあるときだけワンクリック追加ボタンを表示する。"""
-        if not hasattr(self, 'quick_bind_but'):
-            return
-        missing = self._get_missing_kept_influences()
-        if not missing:
-            self.quick_bind_but.setVisible(False)
-            return
-
-        short_names = [inf.split('|')[-1].split(':')[-1] for inf in missing]
-        if len(short_names) == 1:
-            label = '+ Bind: ' + short_names[0]
-        else:
-            label = '+ Bind: {0} (+{1})'.format(short_names[0], len(short_names) - 1)
-        self.quick_bind_but.setText(label)
-        self.quick_bind_but.setVisible(True)
-
-    def quick_bind_kept_influences(self):
-        """記憶中の未バインドボーンを現在の対象メッシュへ追加し、即座にセル選択する。"""
-        missing = self._get_missing_kept_influences()
-        hl_nodes = getattr(self, 'hl_nodes', None) or []
-        if not missing or not hl_nodes:
-            return
-
-        added_any = False
-        for node in hl_nodes:
-            skin_clusters = cmds.ls(cmds.listHistory(node), type='skinCluster') or []
-            if not skin_clusters:
-                continue
-            current_infs = cmds.ls(cmds.skinCluster(skin_clusters[0], q=True, inf=True) or [], l=True) or []
-            to_add = [inf for inf in missing if inf not in current_infs and cmds.objExists(inf)]
-            if to_add:
-                cmds.skinCluster(skin_clusters[0], e=True, ai=to_add, lw=True, ug=False, wt=0, ps=0)
-                added_any = True
-
-        if added_any:
-            self.get_set_skin_weight(cycle=True)
-            names = ', '.join(inf.split('|')[-1].split(':')[-1] for inf in missing)
-            self.set_message(msg='- Bound & Selected : {0} -'.format(names), error=False)
-
-        
-    joint_tool = 0
-    def change_joint_tool_mode(self, id):
-        self.joint_tool = id
-        
-    #ヘッダーからジョイントを選択しに行く
-    pre_tool = None
-    header_selection = None
-    pre_comp_mode = None
-    target_tool_list = [None, 'scaleSuperContext', 'RotateSuperContext', 'moveSuperContext']
-    def _select_influence_in_viewport(self, influence):
-        """指定インフルエンスをビューポートで選択し、設定されたマニピュレータへ切り替える。"""
-        if not influence or not cmds.objExists(influence):
-            return
-        with qt.suspend_undo():
-            self.pre_tool = cmds.currentCtx()  # ツールを復旧するために取得
-            self.header_selection = list(self.original_selection) if self.original_selection else []
-            self.pre_comp_mode = cmds.selectMode(q=True, co=True)
-            def _do_inf_select():
-                cmds.select(influence)
-                if self.target_tool_list[self.joint_tool]:
-                    cmds.setToolTo(self.target_tool_list[self.joint_tool])
-            self._run_internal_selection(_do_inf_select)
-
-    def pop_header_bone_menu(self, column):
-        """ボーン名ヘッダーの Shift / Ctrl 右クリック時にボーン名コピー・選択メニューを表示する。"""
-        all_infs = getattr(self, 'all_influences', None) or []
-        if column < 0 or column >= len(all_infs):
-            return
-        influence = all_infs[column]
-        short_name = influence.split('|')[-1]
-
-        menu = QMenu(self)
-        copy_act = menu.addAction(
-            lang.Lang(
-                en='Copy Bone Name ({0})',
-                ja=u'ボーン名をコピー ({0})',
-            ).output().format(short_name)
-        )
-        copy_act.triggered.connect(
-            lambda _=False, jp=influence: self.copy_bone_names_to_clipboard([jp], full_path=False)
-        )
-
-        # 複数列が選択中なら選択ボーン名の一括コピーも提供する
-        sel_infs = []
-        seen_cols = set()
-        for item in (getattr(self, 'selected_items', None) or []):
-            col = item.column()
-            if col not in seen_cols and 0 <= col < len(all_infs):
-                seen_cols.add(col)
-                sel_infs.append(all_infs[col])
-        if len(sel_infs) > 1:
-            copy_all_act = menu.addAction(
-                lang.Lang(
-                    en='Copy All Selected Bone Names ({0})',
-                    ja=u'選択中のボーン名をすべてコピー ({0}本)',
-                ).output().format(len(sel_infs))
-            )
-            copy_all_act.triggered.connect(
-                lambda _=False, jps=list(sel_infs): self.copy_bone_names_to_clipboard(jps, full_path=False)
-            )
-
-        copy_path_act = menu.addAction(
-            lang.Lang(
-                en='Copy Bone Full Path',
-                ja=u'ボーンのフルパスをコピー',
-            ).output()
-        )
-        copy_path_act.triggered.connect(
-            lambda _=False, jp=influence: self.copy_bone_names_to_clipboard([jp], full_path=True)
-        )
-
-        menu.addSeparator()
-        sel_act = menu.addAction(
-            lang.Lang(
-                en='Select Joint ({0})',
-                ja=u'ジョイントを選択 ({0})',
-            ).output().format(short_name)
-        )
-        sel_act.triggered.connect(lambda _=False, jp=influence: self._select_influence_in_viewport(jp))
-
-        exec_func = getattr(menu, 'exec_', None) or getattr(menu, 'exec')
-        exec_func(QCursor.pos())
-
-    def select_joint_from_header(self):
-        if not getattr(self, 'all_influences', None):
-            return
-        v_header = self.view_widget.verticalHeader()
-        v_header_width = v_header.sizeHint().width()
-        pos = self.view_widget.mapFromGlobal(QCursor.pos())
-        pos_x = pos.x() - v_header_width - 2  # 誤差補正
-        column = self.view_widget.columnAt(pos_x)
-        if column < 0 or column >= len(self.all_influences):
-            return
-        shift_mod = qt.check_key_modifiers(Qt.ShiftModifier)
-        ctrl_mod = qt.check_key_modifiers(Qt.ControlModifier)
-        if shift_mod or ctrl_mod:
-            self.pop_header_bone_menu(column)
-            return
-        influence = self.all_influences[column]
-        self._select_influence_in_viewport(influence)
-
-    # Adjustボタン押したとき、頂点選択しにいく
-    def select_vertex_from_cells(self):
-        rows = list(set([item.row() for item in self.selected_items if item.row() in self.vtx_row_dict]))
-        vertices = [self.vtx_row_dict[r][5] for r in rows]
-        if vertices:
-            with qt.undo_chunk('SIWE_SelectVertexFromCells'):
-                cmds.selectMode(co=True)
-                cmds.select(vertices, r=True)
-            
-    #選択されているセルの行のみの表示に絞る
     def show_selected_cells(self):
         rows = list(set([item.row() for item in self.selected_items]))
         self.show_dict = defaultdict(lambda : [])
@@ -1598,44 +830,43 @@ class EditorViewControllerMixin(object):
             node = vtx_row_dict[6]
             self.show_dict[node]  += [vtx_row_dict[0]]
         self.get_set_skin_weight(show_dict=self.show_dict)
-                
+
     def show_all_cells(self):
         self.get_set_skin_weight(cycle=True, show_all=True)
-            
+
     def show_bad_rows(self):
-        self.get_set_skin_weight(show_all=True)
+        self.get_set_skin_weight(show_all=True, scan_only=True)
         rows = set()
         self.show_dict = defaultdict(lambda : [])
         self.show_dict['clear'] = []#何も見つからなかった時のために初期値与える
         if self.under_wt_but.isChecked():
-            rows = rows | self.weight_model.under_weight_rows
+            rows = rows | self.under_weight_rows
         if self.over_wt_but.isChecked():
-            rows = rows | self.weight_model.over_weight_rows
+            rows = rows | self.over_weight_rows
         if self.over_inf_but.isChecked():
-            rows = rows | self.weight_model.over_influence_limit_rows
+            rows = rows | self.over_influence_limit_rows
         for r in rows:
             vtx_row_dict = self.vtx_row_dict[r]
             node = vtx_row_dict[6]
             self.show_dict[node]  += [vtx_row_dict[0]]
         self.get_set_skin_weight(show_dict=self.show_dict, show_bad=True)
-        
 
-    # ビューの状態を更新する
     def refresh_table_view(self):
         is_slider_drag = bool(getattr(self, 'change_flag', False))
-        if is_slider_drag:
-            # スライダードラッグ中はフォーカスを奪わず軽量にテーブル描画のみ更新する
-            try:
-                vp = self.view_widget.viewport()
-                if vp is not None:
-                    vp.update()
-            except Exception:
-                pass
-        else:
-            # 通常操作時はフォーカス更新と縦ヘッダー行表示を同期する
-            self.view_widget.setFocus()
-            self.view_widget.clearFocus()
-            self.view_widget.setFocus()
+        # 不要セルを 0.0 へ消去した場合は即座に強調背景を解除する
+        if hasattr(self, 'weight_model') and getattr(self.weight_model, 'leak_cells', None):
+            remaining = set()
+            for r_idx, c_idx in self.weight_model.leak_cells:
+                val = self.weight_model.get_data(row=r_idx, column=c_idx)
+                if val is not None and val > 1e-6:
+                    remaining.add((r_idx, c_idx))
+            self.weight_model.leak_cells = remaining
+        try:
+            vp = self.view_widget.viewport()
+            if vp is not None:
+                vp.update()
+        except Exception:
+            pass
         header = self.view_widget.verticalHeader()
         for i in range(header.count()):
             header.updateSection(i)

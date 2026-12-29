@@ -43,53 +43,19 @@ _CANONICAL_PRIMARY_CHILDREN = {
     "foot": ("toe",),
 }
 
+from ...helpers.math_vector import (
+    vec_add as _vec_add,
+    vec_sub as _vec_sub,
+    vec_scale as _vec_scale,
+    vec_dot as _vec_dot,
+    vec_cross as _vec_cross,
+    vec_len as _vec_len,
+    vec_norm as _vec_norm,
+    dist_sq as _dist_sq,
+    dist as _dist,
+)
+
 _FOOT_LIKE_CANONICALS = ("foot", "toe")
-
-
-def _vec_add(a, b):
-    return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
-
-
-def _vec_sub(a, b):
-    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
-
-
-def _vec_scale(a, s):
-    return (a[0] * s, a[1] * s, a[2] * s)
-
-
-def _dist_sq(a, b):
-    dx = a[0] - b[0]
-    dy = a[1] - b[1]
-    dz = a[2] - b[2]
-    return dx * dx + dy * dy + dz * dz
-
-
-def _dist(a, b):
-    return math.sqrt(max(0.0, _dist_sq(a, b)))
-
-
-def _vec_dot(a, b):
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-
-
-def _vec_cross(a, b):
-    return (
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    )
-
-
-def _vec_len(a):
-    return math.sqrt(max(0.0, _vec_dot(a, a)))
-
-
-def _vec_norm(a, fallback=(0.0, 1.0, 0.0)):
-    ln = _vec_len(a)
-    if ln <= 1e-9:
-        return fallback
-    return (a[0] / ln, a[1] / ln, a[2] / ln)
 
 
 def _median(values, default_val=1.0):

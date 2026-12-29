@@ -31,6 +31,11 @@ ai-task-docs/
 _joint_pose_backups/
 _old/
 _backups/
+_helper_bone_weights/
+_helper_bone_weights_bak*/
+_helper_bone_rigs/
+_vertex_pos_refs/
+*_vtx_pos_ref.json
 _last_joint_cache.json
 _model_edit_prefs.json
 _pose_edit_prefs.json
@@ -42,6 +47,12 @@ siweighteditor_improve_reference_weights/
 Scripting_Files/
 siwe_improve_debug.log
 siwe_*.log
+_tmp_*/
+_maya_app_test/
+scratch/
+*.ma
+*.mb
+*.mayaSwatches
 
 # OS・エディタ・AI 作業ディレクトリ
 .DS_Store

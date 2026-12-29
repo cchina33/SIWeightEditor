@@ -44,6 +44,23 @@ def _get_visualizer_state():
         return None, 64
 
 
+def _project_world_to_viewport(world_pt, frame_context):
+    """MFrameContext の ViewProj 行列を使ってワールド座標をビューポート画素座標へ変換する。"""
+    try:
+        vp_mtx = frame_context.getMatrix(omr.MFrameContext.kViewProjMtx)
+        ox, oy, w, h = frame_context.getViewportDimensions()
+        if w <= 0 or h <= 0:
+            return None
+        clip = om2.MPoint(world_pt.x, world_pt.y, world_pt.z, 1.0) * vp_mtx
+        if abs(clip.w) <= 1e-6:
+            return None
+        ndc_x = clip.x / clip.w
+        ndc_y = clip.y / clip.w
+        return (ox + (ndc_x * 0.5 + 0.5) * w, oy + (ndc_y * 0.5 + 0.5) * h)
+    except Exception:
+        return None
+
+
 def _weight_to_heatmap_color(weight):
     """ウェイト値（0.0～1.0）に応じたヒートマップ色（青→緑→黄→赤）を返す。"""
     w = max(0.0, min(1.0, float(weight)))
@@ -146,7 +163,7 @@ def _compute_origin_from_cached_meshes(cached_meshes, collect_individual):
     return origin, individual_points
 
 
-def _build_bbox_from_points(origin, vertex_points, entries, remap_target=None):
+def _build_bbox_from_points(origin, vertex_points, entries, remap_target=None, child_bones=None):
     """計算済み座標から余白付きバウンディングボックスを作成する。"""
     bbox = om2.MBoundingBox()
     if origin is not None:
@@ -155,6 +172,10 @@ def _build_bbox_from_points(origin, vertex_points, entries, remap_target=None):
         bbox.expand(pt)
     for entry in entries:
         bbox.expand(entry["position"])
+    for child in (child_bones or []):
+        bbox.expand(child["position"])
+        if child.get("parent_position") is not None:
+            bbox.expand(child["parent_position"])
     if remap_target is not None:
         bbox.expand(remap_target["position"])
         for child_pt in remap_target.get("child_positions") or []:
@@ -203,9 +224,12 @@ class BoneVisualizerData(om2.MUserData):
         self.origin = None
         self.vertex_points = []
         self.entries = []
+        self.child_bones = []
         self.remap_target = None
         self.show_lines = True
         self.show_labels = True
+        self.show_bone_names = True
+        self.label_position = "bone"
         self.dashed_tiny = True
         self.tiny_threshold = 0.05
 
@@ -245,11 +269,12 @@ class BoneVisualizerDrawOverride(omr.MPxDrawOverride):
         self._cached_enabled = False
         self._cached_meshes = []
         self._cached_joints = []
+        self._cached_child_bones = []
         self._cached_remap_dag = None
         self._cached_remap_child_dags = []
         self._cached_remap_label = ""
         self._cached_collect_individual = False
-        self._cached_options = (True, True, True, 0.05)
+        self._cached_options = (True, True, True, 0.05, "bone", True)
         self._cached_bbox = _DEFAULT_BBOX
 
     def supportedDrawAPIs(self):
@@ -265,6 +290,7 @@ class BoneVisualizerDrawOverride(omr.MPxDrawOverride):
             self._cached_enabled = False
             self._cached_meshes = []
             self._cached_joints = []
+            self._cached_child_bones = []
             self._cached_remap_dag = None
             self._cached_remap_child_dags = []
             self._cached_remap_label = ""
@@ -278,15 +304,22 @@ class BoneVisualizerDrawOverride(omr.MPxDrawOverride):
         self._cached_version = version
         self._cached_meshes = []
         self._cached_joints = []
+        self._cached_child_bones = []
         self._cached_remap_dag = None
         self._cached_remap_child_dags = []
         self._cached_remap_label = ""
         self._cached_enabled = bool(state.get("enabled", False))
+        label_pos = str(state.get("label_position") or "bone")
+        if label_pos not in ("bone", "vertex"):
+            label_pos = "bone"
+        show_bone_names = bool(state.get("show_bone_names", True))
         self._cached_options = (
             bool(state.get("show_lines", True)),
             bool(state.get("show_labels", True)),
             bool(state.get("dashed_tiny", True)),
             float(state.get("tiny_threshold", 0.05)),
+            label_pos,
+            show_bone_names,
         )
 
         # Remap 変更先ボーンの X-Ray ハイライト対象は Bone Vis の ON/OFF に関係なく解決する
@@ -334,6 +367,7 @@ class BoneVisualizerDrawOverride(omr.MPxDrawOverride):
         if total_vtx_count > 1:
             mode_tag = " [max]" if aggregate_mode == "max" else " [avg]"
 
+        show_bone_names = bool(state.get("show_bone_names", True))
         value_format = "{0:." + str(max(0, decimals)) + "f}"
         joint_items = []
         for inf in influences:
@@ -343,23 +377,38 @@ class BoneVisualizerDrawOverride(omr.MPxDrawOverride):
             weight = float(inf["weight"])
             is_zero = bool(inf.get("is_zero", False)) or (weight <= 1e-6)
             display_val = value_format.format(0.0 if is_zero else weight * max_weight)
-            label_text = "{0}: {1}{2}{3}".format(inf["label"], display_val, suffix, mode_tag)
+            if show_bone_names:
+                label_text = "{0}: {1}{2}{3}".format(inf["label"], display_val, suffix, mode_tag)
+            else:
+                label_text = "{0}{1}{2}".format(display_val, suffix, mode_tag)
             selected = bool(inf.get("selected", False))
             joint_items.append((joint_dag, weight, label_text, selected, is_zero))
 
         # ウェイトが小さい順に並べて描画し、重要度の高いボーンを最前面にする
         joint_items.sort(key=lambda item: (item[3], not item[4], item[1]))
         self._cached_joints = joint_items
+
+        # 控えめ表示用の子ボーン DAG をキャッシュする
+        child_items = []
+        for cb in (state.get("child_bones") or []):
+            c_dag = _resolve_dag_path(cb.get("joint"))
+            if c_dag is None:
+                continue
+            p_dag = _resolve_dag_path(cb.get("parent")) if cb.get("parent") else None
+            c_label = "> " + str(cb.get("label") or "")
+            child_items.append((c_dag, p_dag, c_label))
+        self._cached_child_bones = child_items
         return True
 
     def _evaluate_positions(self):
-        """キャッシュ済み DAG から現在フレームの頂点重心・ボーン座標・Remap 変更先座標を高速取得する。"""
+        """キャッシュ済み DAG から現在フレームの頂点重心・ボーン座標・子ボーン座標・Remap 変更先座標を高速取得する。"""
         global _SHARED_BBOX
         zero_pt = om2.MPoint(0.0, 0.0, 0.0)
 
         origin = None
         vertex_points = []
         entries = []
+        child_bones = []
         if self._cached_enabled and self._cached_meshes and self._cached_joints:
             origin, vertex_points = _compute_origin_from_cached_meshes(
                 self._cached_meshes, self._cached_collect_individual
@@ -378,6 +427,24 @@ class BoneVisualizerDrawOverride(omr.MPxDrawOverride):
                         "label": label_text,
                         "selected": selected,
                         "is_zero": is_zero,
+                    })
+                for c_dag, p_dag, c_label in self._cached_child_bones:
+                    if not c_dag.isValid():
+                        continue
+                    try:
+                        c_pos = zero_pt * c_dag.inclusiveMatrix()
+                    except Exception:
+                        continue
+                    p_pos = None
+                    if p_dag is not None and p_dag.isValid():
+                        try:
+                            p_pos = zero_pt * p_dag.inclusiveMatrix()
+                        except Exception:
+                            p_pos = None
+                    child_bones.append({
+                        "position": c_pos,
+                        "parent_position": p_pos,
+                        "label": c_label,
                     })
 
         remap_target = None
@@ -402,12 +469,14 @@ class BoneVisualizerDrawOverride(omr.MPxDrawOverride):
         if (origin is None or not entries) and remap_target is None:
             self._cached_bbox = _DEFAULT_BBOX
             _SHARED_BBOX = _DEFAULT_BBOX
-            return None, [], [], None
+            return None, [], [], [], None
 
-        bbox = _build_bbox_from_points(origin, vertex_points, entries, remap_target=remap_target)
+        bbox = _build_bbox_from_points(
+            origin, vertex_points, entries, remap_target=remap_target, child_bones=child_bones
+        )
         self._cached_bbox = bbox
         _SHARED_BBOX = bbox
-        return origin, vertex_points, entries, remap_target
+        return origin, vertex_points, entries, child_bones, remap_target
 
     def boundingBox(self, objPath, cameraPath):
         try:
@@ -435,19 +504,22 @@ class BoneVisualizerDrawOverride(omr.MPxDrawOverride):
             if not self._cached_enabled and self._cached_remap_dag is None:
                 return data
 
-            origin, vertex_points, entries, remap_target = self._evaluate_positions()
+            origin, vertex_points, entries, child_bones, remap_target = self._evaluate_positions()
             has_bone_vis = bool(self._cached_enabled and origin is not None and entries)
             if not has_bone_vis and remap_target is None:
                 return data
 
-            show_lines, show_labels, dashed_tiny, tiny_threshold = self._cached_options
+            show_lines, show_labels, dashed_tiny, tiny_threshold, label_position, show_bone_names = self._cached_options
             data.enabled = has_bone_vis
             data.origin = origin
             data.vertex_points = vertex_points
             data.entries = entries
+            data.child_bones = child_bones
             data.remap_target = remap_target
             data.show_lines = show_lines
             data.show_labels = show_labels
+            data.show_bone_names = show_bone_names
+            data.label_position = label_position
             data.dashed_tiny = dashed_tiny
             data.tiny_threshold = tiny_threshold
             return data
@@ -480,6 +552,42 @@ class BoneVisualizerDrawOverride(omr.MPxDrawOverride):
         try:
             if has_bone_vis:
                 origin = data.origin
+                # 控えめ表示用の子ボーンをメイン描画より背面側へ薄い色・細い点線で描画する
+                if getattr(data, "child_bones", None):
+                    muted_line_col = om2.MColor((0.55, 0.62, 0.72, 0.42))
+                    muted_pt_col = om2.MColor((0.55, 0.62, 0.72, 0.55))
+                    muted_text_col = om2.MColor((0.74, 0.80, 0.88, 0.68))
+                    muted_bg_col = om2.MColor((0.06, 0.08, 0.10, 0.42))
+
+                    if data.show_lines:
+                        drawManager.setLineStyle(omr.MUIDrawManager.kShortDotted)
+                        drawManager.setColor(muted_line_col)
+                        drawManager.setLineWidth(1.2)
+                        for cb in data.child_bones:
+                            p_pos = cb.get("parent_position")
+                            if p_pos is not None:
+                                drawManager.line(p_pos, cb["position"])
+                        drawManager.setLineStyle(omr.MUIDrawManager.kSolid)
+
+                    drawManager.setColor(muted_pt_col)
+                    drawManager.setPointSize(6.0)
+                    for cb in data.child_bones:
+                        drawManager.point(cb["position"])
+
+                    if data.show_labels and getattr(data, "show_bone_names", True):
+                        drawManager.setFontSize(10)
+                        drawManager.setColor(muted_text_col)
+                        for cb in data.child_bones:
+                            try:
+                                drawManager.text(
+                                    cb["position"],
+                                    cb["label"],
+                                    alignment=omr.MUIDrawManager.kCenter,
+                                    backgroundColor=muted_bg_col,
+                                )
+                            except Exception:
+                                drawManager.text(cb["position"], cb["label"], omr.MUIDrawManager.kCenter)
+
                 # 頂点起点から各ボーンへの接続ラインを描画（ウェイト 0 のボーンには接続ラインを描画しない）
                 if data.show_lines:
                     for entry in data.entries:
@@ -524,7 +632,9 @@ class BoneVisualizerDrawOverride(omr.MPxDrawOverride):
                 drawManager.setPointSize(7.0)
                 drawManager.point(origin)
 
-                # ボーン位置のマーカーとテキストラベルを描画（ウェイト 0 もボーン名・ウェイト値を視覚化）
+                # ボーン位置のマーカーを描画し、指定モードに応じてボーン根元または頂点付近へラベルを描画する
+                vertex_label_entries = []
+                use_vertex_labels = (getattr(data, "label_position", "bone") == "vertex")
                 for entry in data.entries:
                     weight = entry["weight"]
                     is_zero = entry.get("is_zero", False) or (weight <= 1e-6)
@@ -543,23 +653,60 @@ class BoneVisualizerDrawOverride(omr.MPxDrawOverride):
                     drawManager.point(joint_pos)
 
                     if data.show_labels:
-                        drawManager.setFontSize(12)
                         if is_zero:
                             text_color = om2.MColor((0.88, 0.95, 1.0, 1.0))
                             bg_color = om2.MColor((0.10, 0.14, 0.20, 0.85))
                         else:
                             text_color = om2.MColor((1.0, 1.0, 0.55, 1.0)) if is_selected else om2.MColor((0.98, 0.98, 0.98, 1.0))
                             bg_color = om2.MColor((0.18, 0.14, 0.04, 0.85)) if is_selected else om2.MColor((0.06, 0.06, 0.08, 0.78))
-                        drawManager.setColor(text_color)
-                        try:
-                            drawManager.text(
-                                joint_pos,
-                                entry["label"],
-                                alignment=omr.MUIDrawManager.kCenter,
-                                backgroundColor=bg_color,
-                            )
-                        except Exception:
-                            drawManager.text(joint_pos, entry["label"], omr.MUIDrawManager.kCenter)
+
+                        if use_vertex_labels:
+                            vertex_label_entries.append((entry["label"], text_color, bg_color))
+                        else:
+                            drawManager.setFontSize(12)
+                            drawManager.setColor(text_color)
+                            try:
+                                drawManager.text(
+                                    joint_pos,
+                                    entry["label"],
+                                    alignment=omr.MUIDrawManager.kCenter,
+                                    backgroundColor=bg_color,
+                                )
+                            except Exception:
+                                drawManager.text(joint_pos, entry["label"], omr.MUIDrawManager.kCenter)
+
+                # 頂点付近モードではスクリーン空間へ投影して縦にずらし、複数ボーンラベルの重なりを防ぐ
+                if data.show_labels and use_vertex_labels and vertex_label_entries:
+                    screen_xy = _project_world_to_viewport(origin, frameContext)
+                    drawManager.setFontSize(12)
+                    # ウェイトが大きいボーン・選択列ボーンが頂点に最も近い位置へ来るよう逆順で積む
+                    ordered_labels = list(reversed(vertex_label_entries))
+                    if screen_xy is not None:
+                        sx, sy = screen_xy
+                        for stack_idx, (lbl, t_col, b_col) in enumerate(ordered_labels):
+                            pos_2d = om2.MPoint(sx + 14.0, sy + 10.0 + stack_idx * 18.0, 0.0)
+                            drawManager.setColor(t_col)
+                            try:
+                                drawManager.text2d(
+                                    pos_2d,
+                                    lbl,
+                                    alignment=omr.MUIDrawManager.kLeft,
+                                    backgroundColor=b_col,
+                                )
+                            except Exception:
+                                drawManager.text2d(pos_2d, lbl, omr.MUIDrawManager.kLeft)
+                    else:
+                        for lbl, t_col, b_col in ordered_labels:
+                            drawManager.setColor(t_col)
+                            try:
+                                drawManager.text(
+                                    origin,
+                                    lbl,
+                                    alignment=omr.MUIDrawManager.kLeft,
+                                    backgroundColor=b_col,
+                                )
+                            except Exception:
+                                drawManager.text(origin, lbl, omr.MUIDrawManager.kLeft)
 
             # Remap 変更先ボーンの X-Ray マゼンタ強調描画（メッシュ越しでも視認可能にする）
             if has_remap:

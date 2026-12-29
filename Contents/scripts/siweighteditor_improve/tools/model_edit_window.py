@@ -21,7 +21,10 @@ from .unweighted_bone_bind import core as unweighted_bone_core
 from .unweighted_bone_bind import collision_rig as unweighted_bone_collision_rig
 from .unweighted_bone_bind import collision_window as unweighted_bone_collision_window
 from .unweighted_bone_bind import window as unweighted_bone_window
+from .helper_bone import weight_backup as helper_weight_backup
+from .helper_bone import wire_controllers as helper_wire_controllers
 from .helper_bone import elbow_rig as helper_elbow_rig
+from .helper_bone import rig_json_io as helper_rig_json_io
 from .helper_bone import helper_bone_tab
 from .reference_weight import storage as ref_weight_storage
 from .reference_weight import analyzer as ref_weight_analyzer
@@ -31,6 +34,8 @@ from .model_edit import core as model_edit_core
 from .model_edit import progress_dialog
 from .model_edit import backface_window
 from .model_edit import combine_window
+from .model_edit import vertex_pos_ref
+from .model_edit import vtx_check_backface_tab
 from .model_edit import model_bone_tab
 from .model_edit import bind_mirror_tab
 from .model_edit import joint_edit_tab
@@ -48,7 +53,10 @@ _reload(unweighted_bone_core)
 _reload(unweighted_bone_collision_rig)
 _reload(unweighted_bone_collision_window)
 _reload(unweighted_bone_window)
+_reload(helper_weight_backup)
+_reload(helper_wire_controllers)
 _reload(helper_elbow_rig)
+_reload(helper_rig_json_io)
 _reload(helper_bone_tab)
 _reload(ref_weight_storage)
 _reload(ref_weight_analyzer)
@@ -58,6 +66,8 @@ _reload(model_edit_core)
 _reload(progress_dialog)
 _reload(backface_window)
 _reload(combine_window)
+_reload(vertex_pos_ref)
+_reload(vtx_check_backface_tab)
 _reload(model_bone_tab)
 _reload(bind_mirror_tab)
 _reload(joint_edit_tab)
@@ -150,6 +160,7 @@ from .model_edit.progress_dialog import (
 )
 from .model_edit.combine_window import CombineModelEditWindow
 from .model_edit.model_bone_tab import ModelBoneTabMixin
+from .model_edit.vtx_check_backface_tab import VtxCheckBackfaceTabMixin
 from .model_edit.bind_mirror_tab import BindMirrorTabMixin
 from .model_edit.joint_edit_tab import JointEditTabMixin
 from .model_edit.cleanup_tab import CleanupTabMixin
@@ -172,9 +183,13 @@ from .pose_model_edit.storage import (
 from .pose_model_edit.core import (
     detect_other_deformers,
     check_bind_pose_mismatch,
+    check_bind_pose_mismatches_for_meshes,
     check_base_joint_pose_drift,
     check_pose_symmetry,
     start_pose_edit_for_mesh,
+    start_pose_edit_for_meshes,
+    prepare_pose_inverse_restore,
+    commit_pose_inverse_restore,
     finish_pose_edit_and_restore,
     discard_pose_edit_and_restore,
 )
@@ -183,99 +198,21 @@ from .helper_bone.helper_bone_tab import HelperBoneTabMixin
 from .reference_weight.reference_weight_tab import ReferenceWeightTabMixin
 
 
-# 各タブの表示・非表示設定（True: 表示 / False: 非表示）
-TAB_VISIBILITY = {
-    "model_bone": True,       # モデル / ボーン修正
-    "pose_edit": True,        # ポーズモデル修正
-    "cleanup": True,          # メッシュ / シーンクリーンアップ
-    "bind_mirror": True,      # バインド / ミラー＆コピー
-    "joint_orient": True,     # ジョイント修正
-    "helper_bone": True,      # 補助ボーン
-    "weight_analyzer": False, # 解析 / 保存ウェイト
-}
-
-
-class ModelEditLogWindow(qt.SubWindow):
-    """モデリング・ボーン修正およびクリーンアップの詳細履歴を表示する専用ログウィンドウ。"""
-
-    WINDOW_TITLE = "Model Edit Log - SIWeightEditor Improve"
-    WINDOW_OBJECT_NAME = "SIWeightEditorImproveModelEditLogWindow"
-
-    def __init__(self, owner_window):
-        super(ModelEditLogWindow, self).__init__(parent=qt.get_maya_window())
-        self.owner = owner_window
-        self.setWindowTitle(
-            lang.Lang(
-                en="Model Edit Log - SIWeightEditor Improve",
-                ja=u"モデル修正ログ - SIWeightEditor Improve",
-            ).output()
-        )
-        self.setObjectName(self.WINDOW_OBJECT_NAME)
-        self.setAttribute(Qt.WA_DeleteOnClose)
-        self.resize(620, 380)
-
-        central = QWidget(self)
-        self.setCentralWidget(central)
-        layout = QVBoxLayout(central)
-        layout.setContentsMargins(8, 8, 8, 8)
-        layout.setSpacing(6)
-
-        self.log_text = QPlainTextEdit(self)
-        self.log_text.setReadOnly(True)
-        self.log_text.setLineWrapMode(QPlainTextEdit.WidgetWidth)
-        self.log_text.setStyleSheet(
-            "QPlainTextEdit { background-color: #24262b; color: #dcdcdc; border: 1px solid #3c4048; }"
-        )
-        layout.addWidget(self.log_text, 1)
-
-        btn_row = QHBoxLayout()
-        self.clear_but = QPushButton(lang.Lang(en="Clear Log", ja=u"ログをクリア").output())
-        self.clear_but.clicked.connect(self._on_clear_clicked)
-        btn_row.addWidget(self.clear_but)
-
-        btn_row.addStretch(1)
-
-        self.close_but = QPushButton(lang.Lang(en="Close", ja=u"閉じる").output())
-        self.close_but.clicked.connect(self.close)
-        btn_row.addWidget(self.close_but)
-        layout.addLayout(btn_row)
-
-    def set_entries(self, entries):
-        self.log_text.setPlainText("\n\n".join(entries))
-        sb = self.log_text.verticalScrollBar()
-        sb.setValue(sb.maximum())
-
-    def append_entry(self, entry_text):
-        if self.log_text.toPlainText():
-            self.log_text.appendPlainText("")
-        self.log_text.appendPlainText(entry_text)
-        sb = self.log_text.verticalScrollBar()
-        sb.setValue(sb.maximum())
-
-    def _on_clear_clicked(self):
-        self.log_text.clear()
-        if self.owner is not None:
-            self.owner.clear_log_entries()
-
-    def closeEvent(self, event):
-        if self.owner is not None and getattr(self.owner, "log_window", None) is self:
-            self.owner.log_window = None
-        super(ModelEditLogWindow, self).closeEvent(event)
-
-
-def _notify_startup_splash(splash, ratio, message=""):
-    """起動画面インスタンスが渡されている場合に進捗率とステップ文言を安全に更新する。"""
-    if splash is None:
-        return
-    try:
-        if hasattr(splash, "update_step"):
-            splash.update_step(ratio, message)
-    except Exception:
-        pass
+from .model_edit import window_tabs
+_reload(window_tabs)
+from .model_edit.window_tabs import (
+    TAB_VISIBILITY,
+    TAB_PHASE_MAP,
+    ModelEditLogWindow,
+    _notify_startup_splash,
+    ModelEditTabManagerMixin,
+)
 
 
 class ModelEditWindow(
+    ModelEditTabManagerMixin,
     ModelBoneTabMixin,
+    VtxCheckBackfaceTabMixin,
     PoseEditTabMixin,
     BindMirrorTabMixin,
     ReferenceWeightTabMixin,
@@ -294,7 +231,11 @@ class ModelEditWindow(
         super(ModelEditWindow, self).__init__(parent=qt.get_maya_window())
         self.editor = editor_window
         self._closed_flag = False
-        self._dockable_pref = bool(load_model_edit_prefs().get("dockable", False))
+        _init_prefs = load_model_edit_prefs()
+        self._dockable_pref = bool(_init_prefs.get("dockable", False))
+        self._work_phase = str(_init_prefs.get("work_phase", "all")).lower()
+        if self._work_phase not in ("all", "model_rig", "weight"):
+            self._work_phase = "all"
         self.setWindowTitle(
             lang.Lang(
                 en="Rig & Model Toolbox - SIWeightEditor Improve",
@@ -353,7 +294,7 @@ class ModelEditWindow(
             ).output(),
         )
         register_model_edit_scene_callbacks(on_scene_opened=self._on_model_edit_scene_opened)
-        register_pose_scene_callbacks()
+        register_pose_scene_callbacks(on_scene_changed=self._on_pose_edit_scene_changed)
         self._weight_mod_listener = self._update_memory_only_checkbox_state
         register_weight_modified_listener(self._weight_mod_listener)
         self._pose_weight_mod_listener = self._update_pose_memory_only_checkbox_state
@@ -370,6 +311,45 @@ class ModelEditWindow(
         main_layout = QVBoxLayout(central)
         main_layout.setContentsMargins(8, 8, 8, 8)
         main_layout.setSpacing(6)
+
+        # 上部：作業フェーズ切替バー（すべて / モデル・リグ修正 / ウェイト作業）
+        phase_row = QHBoxLayout()
+        phase_row.setContentsMargins(0, 0, 0, 0)
+        phase_row.setSpacing(4)
+
+        phase_lbl = QLabel(lang.Lang(en="Phase:", ja=u"作業フェーズ:").output())
+        phase_lbl.setStyleSheet("color: #c2c8d4; font-weight: bold;")
+        phase_row.addWidget(phase_lbl, 0)
+
+        self.phase_all_but = QPushButton(lang.Lang(en="All", ja=u"すべて").output())
+        self.phase_model_but = QPushButton(lang.Lang(en="Model / Rig Edit", ja=u"モデル・リグ修正").output())
+        self.phase_weight_but = QPushButton(lang.Lang(en="Weight Work", ja=u"ウェイト作業").output())
+
+        self._phase_buttons = {
+            "all": self.phase_all_but,
+            "model_rig": self.phase_model_but,
+            "weight": self.phase_weight_but,
+        }
+        self._phase_button_group = QButtonGroup(self)
+        self._phase_button_group.setExclusive(True)
+        for p_key, p_btn in (
+            ("all", self.phase_all_but),
+            ("model_rig", self.phase_model_but),
+            ("weight", self.phase_weight_but),
+        ):
+            p_btn.setCheckable(True)
+            p_btn.setFixedHeight(25)
+            p_btn.clicked.connect(lambda _checked=False, k=p_key: self.set_work_phase(k, save_pref=True, show_status=True))
+            self._phase_button_group.addButton(p_btn)
+            phase_row.addWidget(p_btn, 0)
+
+        self.phase_info_label = QLabel("")
+        self.phase_info_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.phase_info_label.setFixedHeight(25)
+        self.phase_info_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.phase_info_label.setStyleSheet("color: #aeb6c4; font-size: 11px; padding-right: 2px;")
+        phase_row.addWidget(self.phase_info_label, 1)
+        main_layout.addLayout(phase_row)
 
         self.tabs = QTabWidget(self)
         self.tabs.setMovable(True)
@@ -396,11 +376,6 @@ class ModelEditWindow(
                 lang.Lang(en="Mesh / Scene Cleanup", ja=u"メッシュ / シーンクリーンアップ").output(),
             ),
             (
-                "bind_mirror",
-                self._build_bind_mirror_tab,
-                lang.Lang(en="Bind / Mirror & Copy", ja=u"バインド / ミラー＆コピー").output(),
-            ),
-            (
                 "joint_orient",
                 self._build_joint_orient_tab,
                 lang.Lang(en="Joint Edit", ja=u"ジョイント修正").output(),
@@ -409,6 +384,21 @@ class ModelEditWindow(
                 "helper_bone",
                 self._build_helper_bone_tab,
                 lang.Lang(en="Helper Bone", ja=u"補助ボーン").output(),
+            ),
+            (
+                "vtx_check_backface",
+                self._build_vtx_check_backface_tab,
+                lang.Lang(en="0F Vtx Check / Backface", ja=u"0F 頂点チェック / 裏面作成").output(),
+            ),
+            (
+                "bind_skin",
+                self._build_bind_skin_tab,
+                lang.Lang(en="Bind", ja=u"バインド").output(),
+            ),
+            (
+                "bind_mirror",
+                self._build_bind_mirror_tab,
+                lang.Lang(en="Mirror / Copy / Paste", ja=u"ミラー / コピー / 頂点貼付").output(),
             ),
             (
                 "weight_analyzer",
@@ -434,7 +424,11 @@ class ModelEditWindow(
             )
             widget = builder_fn()
             self._tab_order.append(tab_key)
-            self._tab_entries[tab_key] = {"widget": widget, "label": label}
+            self._tab_entries[tab_key] = {
+                "widget": widget,
+                "label": label,
+                "phase": TAB_PHASE_MAP.get(tab_key, "model_rig"),
+            }
             self.tabs.addTab(widget, label)
 
         _notify_startup_splash(
@@ -450,8 +444,10 @@ class ModelEditWindow(
         tab_bar.setContextMenuPolicy(Qt.CustomContextMenu)
         tab_bar.customContextMenuRequested.connect(self._on_tab_bar_context_menu)
         tab_bar.tabMoved.connect(self._on_tab_moved)
+        self.tabs.currentChanged.connect(self._on_toolbox_tab_changed)
 
         self._tab_visibility = self._resolve_initial_tab_visibility()
+        self._update_phase_bar_ui()
         self.apply_tab_visibility(self._tab_visibility)
         main_layout.addWidget(self.tabs, 1)
 
@@ -532,35 +528,6 @@ class ModelEditWindow(
         else:
             qt.change_button_color(self.docking_but, textColor=[210, 214, 222], bgColor=[66, 70, 78])
 
-    def get_current_tab_key(self):
-        """現在アクティブなタブのキー名を返す。"""
-        if not hasattr(self, "tabs"):
-            return None
-        cur_w = self.tabs.currentWidget()
-        for key, entry in self._tab_entries.items():
-            if entry.get("widget") is cur_w:
-                return key
-        return None
-
-    def select_tab_by_key(self, tab_key):
-        """指定したキー名のタブが表示中であればアクティブにする。"""
-        if not tab_key or tab_key not in self._tab_entries:
-            return
-        widget = self._tab_entries[tab_key]["widget"]
-        idx = self.tabs.indexOf(widget)
-        if idx >= 0:
-            if (not hasattr(self.tabs, "isTabVisible")) or self.tabs.isTabVisible(idx):
-                self.tabs.setCurrentIndex(idx)
-
-    def jump_to_tab_by_key(self, tab_key):
-        """指定したタブへ切り替える（非表示設定になっていた場合は自動で再表示してからアクティブ化）。"""
-        if not tab_key or tab_key not in self._tab_entries:
-            return False
-        if not bool(self._tab_visibility.get(tab_key, True)):
-            self.set_user_tab_visible(tab_key, True)
-        self.select_tab_by_key(tab_key)
-        return self.get_current_tab_key() == tab_key
-
     def toggle_dockable(self):
         """Maya UI へのドッキング有効 / 無効を保存し、現在のタブを維持したまま安全に再表示する。"""
         new_dockable = bool(self.docking_but.isChecked())
@@ -592,349 +559,6 @@ class ModelEditWindow(
             _reopen()
         else:
             cmds.evalDeferred(_reopen)
-
-    def _resolve_initial_tab_order(self, default_keys):
-        """保存済みタブ順序と既定タブ一覧を安全にマージし、欠落・重複のない順序を返す。"""
-        valid_set = set(default_keys)
-        saved_order = load_model_edit_prefs().get("tab_order") or []
-        merged = []
-        seen = set()
-        if isinstance(saved_order, (list, tuple)):
-            for key in saved_order:
-                key_str = str(key)
-                if key_str in valid_set and key_str not in seen:
-                    seen.add(key_str)
-                    merged.append(key_str)
-        for key in default_keys:
-            if key not in seen:
-                seen.add(key)
-                merged.append(key)
-        return merged
-
-    def _sync_tab_order_from_widget(self):
-        """QTabWidget 上の現在のタブ配置から _tab_order を最新状態へ同期する。"""
-        if not hasattr(self, "tabs"):
-            return list(self._tab_order)
-        widget_to_key = {
-            entry["widget"]: key
-            for key, entry in self._tab_entries.items()
-            if entry.get("widget") is not None
-        }
-        present_order = []
-        for idx in range(self.tabs.count()):
-            w = self.tabs.widget(idx)
-            key = widget_to_key.get(w)
-            if key and key not in present_order:
-                present_order.append(key)
-
-        # PySide2 互換フォールバック等で一時的に外れている非表示タブがあれば順序を補完する
-        for key in self._tab_order:
-            if key not in present_order and key in self._tab_entries:
-                present_order.append(key)
-        for key in self._default_tab_order:
-            if key not in present_order and key in self._tab_entries:
-                present_order.append(key)
-
-        self._tab_order = present_order
-        return list(self._tab_order)
-
-    def _on_tab_moved(self, _from_index, _to_index):
-        """ユーザーがタブ見出しをドラッグ＆ドロップで並べ替えたときに順序を自動保存する。"""
-        if getattr(self, "_reordering_tabs", False):
-            return
-        new_order = self._sync_tab_order_from_widget()
-        save_model_edit_prefs({"tab_order": new_order})
-        self._set_status(
-            lang.Lang(
-                en="Tab order updated (saved).",
-                ja=u"タブの並び順を変更しました（設定を保存済み）。",
-            ).output(),
-            error=False,
-        )
-
-    def apply_tab_order(self, order_keys):
-        """指定したキー順序へタブ配置を再整列し、アクティブタブと表示状態を維持する。"""
-        if not hasattr(self, "tabs"):
-            return
-        valid_set = set(self._tab_entries.keys())
-        target_order = []
-        seen = set()
-        for key in (order_keys or []):
-            key_str = str(key)
-            if key_str in valid_set and key_str not in seen:
-                seen.add(key_str)
-                target_order.append(key_str)
-        for key in self._default_tab_order:
-            if key in valid_set and key not in seen:
-                seen.add(key)
-                target_order.append(key)
-
-        cur_tab_key = self.get_current_tab_key()
-        tab_bar = self.tabs.tabBar()
-        self._reordering_tabs = True
-        try:
-            target_idx = 0
-            for key in target_order:
-                widget = self._tab_entries[key]["widget"]
-                cur_idx = self.tabs.indexOf(widget)
-                if cur_idx < 0:
-                    continue
-                if cur_idx != target_idx:
-                    tab_bar.moveTab(cur_idx, target_idx)
-                target_idx += 1
-            self._tab_order = list(target_order)
-        finally:
-            self._reordering_tabs = False
-
-        self.apply_tab_visibility(self._tab_visibility)
-        if cur_tab_key:
-            self.select_tab_by_key(cur_tab_key)
-
-    def reset_user_tab_order(self):
-        """タブの並び順を既定順序へ戻して設定ファイルへ保存する。"""
-        self.apply_tab_order(self._default_tab_order)
-        save_model_edit_prefs({"tab_order": []})
-        self._set_status(
-            lang.Lang(
-                en="Tab order restored to default.",
-                ja=u"タブの並び順を既定の順序へ戻しました。",
-            ).output(),
-            error=False,
-        )
-
-    def _resolve_initial_tab_visibility(self):
-        """コード側の TAB_VISIBILITY と保存済みユーザー設定を合成し、最低 1 タブ表示を保証する。"""
-        merged = {}
-        for key in self._tab_order:
-            merged[key] = bool(TAB_VISIBILITY.get(key, True))
-
-        saved_tv = load_model_edit_prefs().get("tab_visibility") or {}
-        if isinstance(saved_tv, dict):
-            for key in self._tab_order:
-                if key in saved_tv:
-                    merged[key] = bool(saved_tv[key])
-
-        if self._tab_order and not any(merged.get(k, False) for k in self._tab_order):
-            for key in self._tab_order:
-                merged[key] = bool(TAB_VISIBILITY.get(key, True))
-            if not any(merged.get(k, False) for k in self._tab_order):
-                merged[self._tab_order[0]] = True
-        return merged
-
-    def get_visible_tab_keys(self):
-        """現在表示状態になっているタブキー一覧を登録順で返す。"""
-        return [k for k in self._tab_order if bool(self._tab_visibility.get(k, True))]
-
-    def _ensure_active_tab_visible(self):
-        """現在選択中のタブが非表示になっている場合、最初の表示中タブへアクティブを切り替える。"""
-        if not hasattr(self, "tabs"):
-            return
-        if hasattr(self.tabs, "isTabVisible"):
-            cur_idx = self.tabs.currentIndex()
-            if cur_idx < 0 or not self.tabs.isTabVisible(cur_idx):
-                for i in range(self.tabs.count()):
-                    if self.tabs.isTabVisible(i):
-                        self.tabs.setCurrentIndex(i)
-                        break
-
-    def _update_tab_visibility_button_label(self):
-        """下部の「タブ表示」ボタン表記と配色を現在の表示タブ数に合わせて更新する。"""
-        if not hasattr(self, "tab_visibility_but"):
-            return
-        total = len(self._tab_order)
-        visible_cnt = len(self.get_visible_tab_keys())
-        if visible_cnt < total:
-            self.tab_visibility_but.setText(
-                lang.Lang(
-                    en="Tabs ({0}/{1})",
-                    ja=u"タブ表示 ({0}/{1})",
-                ).output().format(visible_cnt, total)
-            )
-            qt.change_button_color(self.tab_visibility_but, textColor=[255, 255, 255], bgColor=[78, 96, 134])
-        else:
-            self.tab_visibility_but.setText(
-                lang.Lang(en="Tabs", ja=u"タブ表示").output()
-            )
-            qt.change_button_color(self.tab_visibility_but, textColor=[210, 214, 222], bgColor=[66, 70, 78])
-
-    def _build_tab_visibility_menu(self, clicked_tab_key=None):
-        """タブの表示・非表示を切り替えるポップアップメニューを構築して返す。"""
-        menu = QMenu(self)
-        visible_keys = self.get_visible_tab_keys()
-        only_one_visible = len(visible_keys) <= 1
-
-        if clicked_tab_key and clicked_tab_key in self._tab_entries:
-            if bool(self._tab_visibility.get(clicked_tab_key, True)):
-                label = self._tab_entries[clicked_tab_key]["label"]
-                hide_act = menu.addAction(
-                    lang.Lang(
-                        en="Hide '{0}'",
-                        ja=u"このタブを非表示（{0}）",
-                    ).output().format(label)
-                )
-                hide_act.setEnabled(not only_one_visible)
-                hide_act.triggered.connect(
-                    lambda _=False, k=clicked_tab_key: self.set_user_tab_visible(k, False)
-                )
-                menu.addSeparator()
-
-        for key in self._tab_order:
-            entry = self._tab_entries[key]
-            is_vis = bool(self._tab_visibility.get(key, True))
-            act = menu.addAction(entry["label"])
-            act.setCheckable(True)
-            act.setChecked(is_vis)
-            if is_vis and only_one_visible:
-                act.setEnabled(False)
-            act.toggled.connect(
-                lambda checked, k=key: self.set_user_tab_visible(k, checked)
-            )
-
-        menu.addSeparator()
-        reset_order_act = menu.addAction(
-            lang.Lang(
-                en="Reset Tab Order to Default",
-                ja=u"並び順を既定へ戻す",
-            ).output()
-        )
-        reset_order_act.setEnabled(list(self._tab_order) != list(self._default_tab_order))
-        reset_order_act.triggered.connect(lambda _=False: self.reset_user_tab_order())
-
-        reset_act = menu.addAction(
-            lang.Lang(
-                en="Show All Tabs (Reset Default)",
-                ja=u"すべて表示（既定へ戻す）",
-            ).output()
-        )
-        reset_act.triggered.connect(lambda _=False: self.reset_user_tab_visibility())
-        return menu
-
-    def _exec_popup_menu(self, menu, global_pos):
-        """PySide6 / PySide2 互換でポップアップメニューを実行する。"""
-        exec_fn = getattr(menu, "exec", None) or getattr(menu, "exec_", None)
-        if exec_fn is not None:
-            exec_fn(global_pos)
-
-    def _show_tab_visibility_menu(self):
-        """下部の「タブ表示」ボタンの上側へタブ表示設定メニューを開く。"""
-        menu = self._build_tab_visibility_menu(clicked_tab_key=None)
-        hint_h = menu.sizeHint().height()
-        pos = self.tab_visibility_but.mapToGlobal(QPoint(0, -hint_h))
-        self._exec_popup_menu(menu, pos)
-
-    def _on_tab_bar_context_menu(self, pos):
-        """タブ見出し上で右クリックされたときに非表示・再表示コンテキストメニューを開く。"""
-        tab_bar = self.tabs.tabBar()
-        tab_idx = tab_bar.tabAt(pos)
-        clicked_key = None
-        if tab_idx >= 0:
-            widget = self.tabs.widget(tab_idx)
-            for key, entry in self._tab_entries.items():
-                if entry.get("widget") is widget:
-                    clicked_key = key
-                    break
-        menu = self._build_tab_visibility_menu(clicked_tab_key=clicked_key)
-        self._exec_popup_menu(menu, tab_bar.mapToGlobal(pos))
-
-    def set_user_tab_visible(self, tab_key, visible):
-        """ユーザー操作によるタブ表示・非表示を適用し、安全ガード付きで設定ファイルへ保存する。"""
-        if tab_key not in self._tab_entries:
-            raise KeyError("Unknown tab key: {0} (valid: {1})".format(tab_key, ", ".join(self._tab_order)))
-        target_vis = bool(visible)
-        visible_keys = self.get_visible_tab_keys()
-        if (not target_vis) and (tab_key in visible_keys) and (len(visible_keys) <= 1):
-            self._set_status(
-                lang.Lang(
-                    en="At least one tab must remain visible.",
-                    ja=u"最低 1 つのタブは表示状態のままにする必要があります。",
-                ).output(),
-                error=True,
-            )
-            return False
-
-        self.set_tab_visible(tab_key, target_vis)
-        self._ensure_active_tab_visible()
-        save_model_edit_prefs({"tab_visibility": dict(self._tab_visibility)})
-        self._update_tab_visibility_button_label()
-
-        label = self._tab_entries[tab_key]["label"]
-        if target_vis:
-            self._set_status(
-                lang.Lang(
-                    en="Tab '{0}' is now visible (saved).",
-                    ja=u"タブ「{0}」を表示しました（設定を保存済み）。",
-                ).output().format(label),
-                error=False,
-            )
-        else:
-            self._set_status(
-                lang.Lang(
-                    en="Tab '{0}' hidden. Restore anytime from the 'Tabs' button.",
-                    ja=u"タブ「{0}」を非表示にしました（下部の「タブ表示」ボタンからいつでも戻せます）。",
-                ).output().format(label),
-                error=False,
-            )
-        return True
-
-    def reset_user_tab_visibility(self):
-        """ユーザーによるタブ非表示設定を解除し、既定（全表示）へ戻して保存する。"""
-        default_map = {}
-        for key in self._tab_order:
-            default_map[key] = bool(TAB_VISIBILITY.get(key, True))
-        if self._tab_order and not any(default_map.values()):
-            default_map[self._tab_order[0]] = True
-
-        self.apply_tab_visibility(default_map)
-        save_model_edit_prefs({"tab_visibility": {}})
-        self._update_tab_visibility_button_label()
-        self._set_status(
-            lang.Lang(
-                en="All tabs restored to default visibility.",
-                ja=u"すべてのタブを既定の表示状態へ戻しました。",
-            ).output(),
-            error=False,
-        )
-
-    def set_tab_visible(self, tab_key, visible):
-        """指定したキーのタブの表示・非表示を Python から切り替える。"""
-        if tab_key not in self._tab_entries:
-            raise KeyError("Unknown tab key: {0} (valid: {1})".format(tab_key, ", ".join(self._tab_order)))
-        is_vis = bool(visible)
-        self._tab_visibility[tab_key] = is_vis
-        entry = self._tab_entries[tab_key]
-        widget = entry["widget"]
-
-        if hasattr(self.tabs, "setTabVisible"):
-            idx = self.tabs.indexOf(widget)
-            if idx >= 0:
-                self.tabs.setTabVisible(idx, is_vis)
-            self._ensure_active_tab_visible()
-            self._update_tab_visibility_button_label()
-            return
-
-        # PySide2 互換フォールバック（insertTab / removeTab で順序を保って切り替える）
-        idx = self.tabs.indexOf(widget)
-        if is_vis and idx < 0:
-            insert_pos = 0
-            for key in self._tab_order:
-                if key == tab_key:
-                    break
-                if self.tabs.indexOf(self._tab_entries[key]["widget"]) >= 0:
-                    insert_pos += 1
-            self.tabs.insertTab(insert_pos, widget, entry["label"])
-        elif (not is_vis) and idx >= 0:
-            self.tabs.removeTab(idx)
-        self._ensure_active_tab_visible()
-        self._update_tab_visibility_button_label()
-
-    def apply_tab_visibility(self, visibility_map=None):
-        """辞書（TAB_VISIBILITY 形式）に基づいて全タブの表示・非表示を一括適用する。"""
-        target_map = visibility_map if visibility_map is not None else TAB_VISIBILITY
-        for key in self._tab_order:
-            if key in target_map:
-                self.set_tab_visible(key, target_map[key])
-        self._ensure_active_tab_visible()
-        self._update_tab_visibility_button_label()
 
     def _cleanup_resources(self):
         """ウィンドウ閉鎖時（通常 / ドッキング両方）の内部リソースを重複なく 1 回だけ解放する。"""
@@ -1010,6 +634,41 @@ class ModelEditWindow(
         if getattr(sys, "_siwe_active_model_edit_window", None) is self:
             setattr(sys, "_siwe_active_model_edit_window", None)
 
+    def _on_toolbox_tab_changed(self, _index=None):
+        """タブ切替時にポーズモデル修正／モデル修正の一覧とフレーム表示を最新状態へ同期する。"""
+        if getattr(self, "_closed_flag", False) or getattr(self, "_reordering_tabs", False):
+            return
+        cur_key = self.get_current_tab_key()
+        if cur_key == "pose_edit":
+            try:
+                self.reload_pose_record_list(preserve_selection=True)
+            except Exception:
+                pass
+        elif cur_key == "model_bone":
+            try:
+                self.reload_record_list()
+            except Exception:
+                pass
+        elif cur_key == "helper_bone":
+            try:
+                self.refresh_helper_bone_tab()
+            except Exception:
+                pass
+
+    def _on_pose_edit_scene_changed(self):
+        """シーン開き直し・新規シーン作成時にポーズモデル修正の一覧ステータスを自動更新する。"""
+        if getattr(self, "_closed_flag", False):
+            return
+        try:
+            if hasattr(qt, "shiboken") and not qt.shiboken.isValid(self):
+                return
+        except Exception:
+            return
+        try:
+            self.reload_pose_record_list()
+        except Exception:
+            pass
+
     def _on_model_edit_scene_opened(self, updated_count=0):
         """シーン開き直し時に復元済みレコードを修正中へ戻したうえで一覧を更新する。"""
         if getattr(self, "_closed_flag", False):
@@ -1021,6 +680,7 @@ class ModelEditWindow(
             return
         try:
             self.reload_record_list()
+            self.reload_pose_record_list()
             self._update_memory_only_checkbox_state()
             if updated_count and updated_count > 0:
                 self._set_status(
@@ -1125,6 +785,8 @@ class ModelEditWindow(
             QMessageBox.No,
         )
         return ans == QMessageBox.Yes
+
+
 
 
 _ACTIVE_MODEL_EDIT_WINDOW = None

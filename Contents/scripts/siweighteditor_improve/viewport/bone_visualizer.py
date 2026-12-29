@@ -29,8 +29,13 @@ STATE = {
     "enabled": False,
     "mesh_vertices": [],
     "influences": [],
+    "child_bones": [],
     "show_lines": True,
     "show_labels": True,
+    "show_bone_names": True,
+    "label_position": "bone",
+    "show_child_bones": False,
+    "child_bone_count": 1,
     "dashed_tiny": True,
     "tiny_threshold": 0.05,
     "aggregate_mode": "avg",
@@ -188,8 +193,9 @@ def mark_dirty():
             pass
 
 
-def set_options(show_lines=None, show_labels=None, dashed_tiny=None, aggregate_mode=None,
-                tiny_threshold=None, max_weight=None, decimals=None):
+def set_options(show_lines=None, show_labels=None, show_bone_names=None, label_position=None,
+                dashed_tiny=None, aggregate_mode=None, tiny_threshold=None, max_weight=None, decimals=None,
+                show_child_bones=None, child_bone_count=None):
     """表示オプションを更新する。"""
     changed = False
     if show_lines is not None and STATE["show_lines"] != bool(show_lines):
@@ -198,6 +204,20 @@ def set_options(show_lines=None, show_labels=None, dashed_tiny=None, aggregate_m
     if show_labels is not None and STATE["show_labels"] != bool(show_labels):
         STATE["show_labels"] = bool(show_labels)
         changed = True
+    if show_bone_names is not None and STATE.get("show_bone_names", True) != bool(show_bone_names):
+        STATE["show_bone_names"] = bool(show_bone_names)
+        changed = True
+    if label_position in ("bone", "vertex") and STATE.get("label_position", "bone") != label_position:
+        STATE["label_position"] = label_position
+        changed = True
+    if show_child_bones is not None and STATE.get("show_child_bones", False) != bool(show_child_bones):
+        STATE["show_child_bones"] = bool(show_child_bones)
+        changed = True
+    if child_bone_count is not None:
+        clamped_cnt = max(1, min(10, int(child_bone_count)))
+        if STATE.get("child_bone_count", 1) != clamped_cnt:
+            STATE["child_bone_count"] = clamped_cnt
+            changed = True
     if dashed_tiny is not None and STATE["dashed_tiny"] != bool(dashed_tiny):
         STATE["dashed_tiny"] = bool(dashed_tiny)
         changed = True
@@ -243,6 +263,7 @@ def clear_state(delete_node=False):
     """描画データのみ、または一時ノードごとクリアする。"""
     STATE["mesh_vertices"] = []
     STATE["influences"] = []
+    STATE["child_bones"] = []
     STATE["vertex_count"] = 0
     if delete_node:
         STATE["enabled"] = False
@@ -321,21 +342,8 @@ def cleanup():
     clear_state(delete_node=True)
 
 
-def _resolve_long_name_cached(node_name, cache):
-    """フルパス名をキャッシュ併用で取得し、不要な cmds.ls 呼び出しを避ける。"""
-    cached = cache.get(node_name)
-    if cached is not None:
-        return cached
-    if node_name.startswith("|"):
-        cache[node_name] = node_name
-        return node_name
-    try:
-        found = cmds.ls(node_name, long=True) or []
-        resolved = found[0] if found else node_name
-    except Exception:
-        resolved = node_name
-    cache[node_name] = resolved
-    return resolved
+from ..helpers.dag import resolve_long_name_cached as _resolve_long_name_cached
+from ..helpers.joint import collect_descendant_joints_bfs as _collect_descendant_joints_bfs
 
 
 def _sample_mesh_vertices(mesh_vtx_map, max_samples):
@@ -512,8 +520,39 @@ def update_from_window(window, max_weight=100.0, decimals=1):
     # ウェイトが大きい順に並べる（ウェイト 0 の選択ボーンは末尾側へ配置）
     influences_entries.sort(key=lambda entry: (not entry.get("is_zero", False), entry["weight"]), reverse=True)
 
+    # 子ボーン控えめ表示が有効な場合は、調整中ボーンの子孫を指定個数ぶん補助表示リストへ収集する
+    child_entries = []
+    if STATE.get("show_child_bones", False) and not getattr(window, "leak_filter", False):
+        child_count = max(1, min(10, int(STATE.get("child_bone_count", 1))))
+        bound_joints = set()
+        for inf_list in (getattr(window, "influences_dict", None) or {}).values():
+            for inf in inf_list:
+                bound_joints.add(_resolve_long_name_cached(inf, long_name_cache))
+        # 選択中ボーン列があればそれを優先起点とし、無ければウェイトが大きい順に起点とする
+        seed_joints = []
+        for jp in sorted(selected_joints):
+            if jp not in seed_joints:
+                seed_joints.append(jp)
+        for entry in influences_entries:
+            if not entry.get("is_zero", False) and entry["joint"] not in seed_joints:
+                seed_joints.append(entry["joint"])
+        desc_pairs = _collect_descendant_joints_bfs(
+            seed_joints,
+            allowed_set=bound_joints if bound_joints else None,
+            exclude_set=added_joints,
+            max_count=child_count,
+        )
+        for child_path, parent_path in desc_pairs:
+            child_short = child_path.split("|")[-1].split(":")[-1]
+            child_entries.append({
+                "joint": child_path,
+                "parent": parent_path,
+                "label": child_short,
+            })
+
     STATE["mesh_vertices"] = _sample_mesh_vertices(mesh_vtx_map, MAX_SAMPLE_VERTICES)
     STATE["influences"] = influences_entries
+    STATE["child_bones"] = child_entries
     STATE["vertex_count"] = valid_row_count
     _bump_version()
 

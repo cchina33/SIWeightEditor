@@ -24,41 +24,19 @@ COLLISION_RBF_ID_ATTR = "siweSkirtRbfPoseId"
 COLLISION_CTRL_NAME = "siwe_skirtCollision_ctrl"
 SWAY_ANIM_LAYER_NAME = "siwe_skirtSway_animLayer"
 
-
-def _vec_sub(a, b):
-    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
-
-
-def _vec_add(a, b):
-    return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
-
-
-def _vec_scale(v, s):
-    return (v[0] * s, v[1] * s, v[2] * s)
-
-
-def _vec_dot(a, b):
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-
-
-def _vec_cross(a, b):
-    return (
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    )
-
-
-def _vec_len(v):
-    return math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+from ...helpers.math_vector import (
+    vec_add as _vec_add,
+    vec_sub as _vec_sub,
+    vec_scale as _vec_scale,
+    vec_dot as _vec_dot,
+    vec_cross as _vec_cross,
+    vec_len as _vec_len,
+)
+from ...helpers.math_vector import vec_norm as _base_vec_norm
 
 
 def _vec_norm(v, fallback=(0.0, 0.0, 1.0)):
-    length = _vec_len(v)
-    if length <= 1e-9:
-        return fallback
-    inv = 1.0 / length
-    return (v[0] * inv, v[1] * inv, v[2] * inv)
+    return _base_vec_norm(v, fallback=fallback)
 
 
 def _world_matrix_om2(node):

@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """ポーズモデル修正コア：2姿勢スナップショット・事前検証・ハイブリッド逆スキニング変換・Aポーズ復元・修正破棄。"""
 
+import contextlib
 import datetime as dt
 import math
 import os
@@ -41,6 +42,26 @@ def _get_dag_path_om2(node_path):
     sel = om2.MSelectionList()
     sel.add(node_path)
     return sel.getDagPath(0)
+
+
+@contextlib.contextmanager
+def _suspend_auto_keyframe():
+    """一時的なフレーム移動や形状操作中に autoKeyframe を停止し、終了後に元状態へ戻す。"""
+    prev_state = None
+    try:
+        prev_state = bool(cmds.autoKeyframe(query=True, state=True))
+        if prev_state:
+            cmds.autoKeyframe(state=False)
+    except Exception:
+        prev_state = None
+    try:
+        yield
+    finally:
+        if prev_state is True:
+            try:
+                cmds.autoKeyframe(state=True)
+            except Exception:
+                pass
 
 
 def _matrix_to_flat16(m):
@@ -152,6 +173,50 @@ def check_bind_pose_mismatch(skin_fn, inf_dags, current_base_matrices_flat16, bb
                 "rot_deg": rot_deg,
             })
     return mismatches
+
+
+def check_bind_pose_mismatches_for_meshes(mesh_longs, base_frame=0.0):
+    """複数メッシュのバインドポーズ不一致を基準フレームへの最小移動で一括検証する。"""
+    entries = []
+    for mesh_long in (mesh_longs or []):
+        if not mesh_long or not cmds.objExists(mesh_long):
+            continue
+        sc = model_edit_core._get_skin_cluster(mesh_long)
+        if not sc:
+            continue
+        try:
+            geo = get_mesh_geometry_om2(mesh_long)
+            bbox_diag = math_utils.compute_bbox_diagonal(geo["points"])
+            skin_sel = om2.MGlobal.getSelectionListByName(sc)
+            skin_fn = oma2.MFnSkinCluster(skin_sel.getDependNode(0))
+            inf_dags = skin_fn.influenceObjects()
+            influences = [inf_dags[i].fullPathName() for i in range(len(inf_dags))]
+            entries.append((mesh_long, skin_fn, inf_dags, influences, bbox_diag))
+        except Exception:
+            continue
+
+    if not entries:
+        return []
+
+    prev_frame = float(cmds.currentTime(query=True))
+    base_frame_f = float(base_frame)
+    results = []
+    with _suspend_auto_keyframe():
+        try:
+            if abs(prev_frame - base_frame_f) > 1e-6:
+                cmds.currentTime(base_frame_f, edit=True)
+            for mesh_long, skin_fn, inf_dags, influences, bbox_diag in entries:
+                try:
+                    cur_mats = [get_joint_world_matrix_flat16_om2(j) for j in influences]
+                    mismatches = check_bind_pose_mismatch(skin_fn, inf_dags, cur_mats, bbox_diag=bbox_diag)
+                    if mismatches:
+                        results.append((mesh_long, mismatches))
+                except Exception:
+                    continue
+        finally:
+            if abs(float(cmds.currentTime(query=True)) - prev_frame) > 1e-6:
+                cmds.currentTime(prev_frame, edit=True)
+    return results
 
 
 def check_base_joint_pose_drift(saved_influences, saved_base_mat16_list, bbox_diag=1.0):
@@ -398,60 +463,62 @@ def _try_invert_shape_for_pattern_a(
     temp_sculpt = None
     inv_node = None
     prev_time = float(cmds.currentTime(query=True))
-    try:
-        # 0F で一時ベースメッシュを複製して元設定・元ウェイトでスキニングする
-        cmds.currentTime(float(base_frame), edit=True)
-        temp_base = (cmds.ls(cmds.duplicate(bak_mesh, name="siwePoseInvBaseTmp", returnRootsOnly=True)[0], long=True) or [None])[0]
-        if not temp_base:
-            return None
+    with _suspend_auto_keyframe():
         try:
-            cmds.parent(temp_base, world=True)
-        except Exception:
-            pass
-        temp_base = (cmds.ls(temp_base.split("|")[-1], long=True) or [temp_base])[0]
-        try:
-            cmds.setAttr(temp_base + ".visibility", True)
-        except Exception:
-            pass
+            # 0F で一時ベースメッシュを複製して元設定・元ウェイトでスキニングする
+            cmds.currentTime(float(base_frame), edit=True)
+            temp_base = (cmds.ls(cmds.duplicate(bak_mesh, name="siwePoseInvBaseTmp", returnRootsOnly=True)[0], long=True) or [None])[0]
+            if not temp_base:
+                return None
+            try:
+                cmds.parent(temp_base, world=True)
+            except Exception:
+                pass
+            temp_base = (cmds.ls(temp_base.split("|")[-1], long=True) or [temp_base])[0]
+            try:
+                cmds.setAttr(temp_base + ".visibility", True)
+            except Exception:
+                pass
 
-        skin_params = payload.get("skin_params") or {}
-        sc = _create_skin_cluster_for_restore(resolved_infs, temp_base, skin_params)
+            skin_params = payload.get("skin_params") or {}
+            sc = _create_skin_cluster_for_restore(resolved_infs, temp_base, skin_params)
 
-        _write_skin_weights_and_blend_om2(temp_base, sc, payload, payload.get("weights") or [], payload.get("blend_weights"))
+            _write_skin_weights_and_blend_om2(temp_base, sc, payload, payload.get("weights") or [], payload.get("blend_weights"))
 
-        # ポーズフレームへ移動して修正後のポーズ形状と invertShape を実行する
-        cmds.currentTime(float(pose_frame), edit=True)
-        temp_sculpt = (cmds.ls(cmds.duplicate(mesh_long, name="siwePoseInvSculptTmp", returnRootsOnly=True)[0], long=True) or [None])[0]
-        if not temp_sculpt:
+            # ポーズフレームへ移動して修正後のポーズ形状と invertShape を実行する
+            cmds.currentTime(float(pose_frame), edit=True)
+            temp_sculpt = (cmds.ls(cmds.duplicate(mesh_long, name="siwePoseInvSculptTmp", returnRootsOnly=True)[0], long=True) or [None])[0]
+            if not temp_sculpt:
+                return None
+            try:
+                cmds.delete(temp_sculpt, constructionHistory=True)
+            except Exception:
+                pass
+
+            inv_res = cmds.invertShape(temp_base, temp_sculpt)
+            inv_name = inv_res[0] if isinstance(inv_res, (list, tuple)) else inv_res
+            if not inv_name or not cmds.objExists(inv_name):
+                return None
+            inv_node = (cmds.ls(inv_name, long=True) or [inv_name])[0]
+            inv_geo = get_mesh_geometry_om2(inv_node)
+            if inv_geo["vertex_count"] != int(payload.get("vertex_count", 0)):
+                return None
+            return inv_geo["points"]
+        except Exception as exc:
+            print("PoseEdit invertShape fallback:", exc)
             return None
-        try:
-            cmds.delete(temp_sculpt, constructionHistory=True)
-        except Exception:
-            pass
-
-        inv_res = cmds.invertShape(temp_base, temp_sculpt)
-        inv_name = inv_res[0] if isinstance(inv_res, (list, tuple)) else inv_res
-        if not inv_name or not cmds.objExists(inv_name):
-            return None
-        inv_node = (cmds.ls(inv_name, long=True) or [inv_name])[0]
-        inv_geo = get_mesh_geometry_om2(inv_node)
-        if inv_geo["vertex_count"] != int(payload.get("vertex_count", 0)):
-            return None
-        return inv_geo["points"]
-    except Exception as exc:
-        print("PoseEdit invertShape fallback:", exc)
-        return None
-    finally:
-        for tmp in (inv_node, temp_sculpt, temp_base):
-            if tmp and cmds.objExists(tmp):
-                try:
-                    cmds.delete(tmp)
-                except Exception:
-                    pass
-        try:
-            cmds.currentTime(prev_time, edit=True)
-        except Exception:
-            pass
+        finally:
+            for tmp in (inv_node, temp_sculpt, temp_base):
+                if tmp and cmds.objExists(tmp):
+                    try:
+                        cmds.delete(tmp)
+                    except Exception:
+                        pass
+            try:
+                if abs(float(cmds.currentTime(query=True)) - prev_time) > 1e-6:
+                    cmds.currentTime(prev_time, edit=True)
+            except Exception:
+                pass
 
 
 def _write_skin_weights_and_blend_om2(mesh_long, skin_cluster, payload, sparse_weights_per_vtx, blend_weights=None):
@@ -631,31 +698,20 @@ def _apply_smooth_on_changed_vertices(mesh_long, skin_cluster, changed_vids, smo
     )
 
 
-def start_pose_edit_for_mesh(
-    mesh_long,
-    base_frame=0.0,
-    use_memory_only=False,
-    on_other_deformers="abort",
-    on_bind_pose_mismatch="abort",
-):
-    """対象メッシュの 2 姿勢（現在ポーズ＆基準 Aポーズ）を退避し、現在フレームのポーズ形状で固定解除する。"""
-    if not cmds.objExists(mesh_long):
+def _capture_mesh_pose_snapshot(mesh_long, on_other_deformers="abort"):
+    """現在フレームのポーズ形状・法線・ボーン行列・ウェイト・スキン属性を採取する。"""
+    if not mesh_long or not cmds.objExists(mesh_long):
         raise RuntimeError("Target mesh does not exist: {0}".format(mesh_long))
 
     skin_cluster = model_edit_core._get_skin_cluster(mesh_long)
     if not skin_cluster:
         raise RuntimeError("No skinCluster found on: {0}".format(mesh_long))
 
-    # 他デフォーマ検出（既定は中止）
     other_deformers = detect_other_deformers(mesh_long)
     if other_deformers and on_other_deformers != "bake_and_remove":
         names = ", ".join("{0}({1})".format(n, t) for n, t in other_deformers)
         raise RuntimeError("Other deformers detected (aborted): {0}".format(names))
 
-    pose_frame = float(cmds.currentTime(query=True))
-    base_frame_f = float(base_frame)
-
-    # まず現在ポーズフレーム（例：190F）での形状・法線・ボーン行列・ウェイト・詳細設定を OpenMaya で取得する
     pose_geo = get_mesh_geometry_om2(mesh_long)
     bbox_diag = math_utils.compute_bbox_diagonal(pose_geo["points"])
 
@@ -724,97 +780,249 @@ def start_pose_edit_for_mesh(
         "deformUserNormals": deform_user_normals,
     }
 
-    # 一時的に基準フレーム（0F）へ移動して Aポーズ形状・ボーン行列・バインドポーズ一致検証・バックアップ複製を取得する
-    record_id = storage.make_pose_record_id()
-    bind_pose_mismatches = []
-    backup_mesh_long = None
-    try:
-        if abs(pose_frame - base_frame_f) > 1e-6:
-            cmds.currentTime(base_frame_f, edit=True)
-
-        base_geo = get_mesh_geometry_om2(mesh_long)
-        if base_geo["vertex_count"] != pose_geo["vertex_count"]:
-            raise RuntimeError("Vertex count differs between pose frame and base frame.")
-        base_joint_matrices = [get_joint_world_matrix_flat16_om2(j) for j in influences]
-
-        bind_pose_mismatches = check_bind_pose_mismatch(
-            skin_fn, inf_dags, base_joint_matrices, bbox_diag=bbox_diag
-        )
-        if bind_pose_mismatches and on_bind_pose_mismatch == "abort":
-            jnames = ", ".join(m["joint"].split("|")[-1] for m in bind_pose_mismatches[:5])
-            raise RuntimeError("Bind pose does not match base frame {0}: {1}".format(base_frame_f, jnames))
-
-        # 0F（Aポーズ）のクリーン複製をシーン内非表示グループへ退避（UV・マテリアル・ロック法線・カラー保持）
-        backup_mesh_long = storage.create_backup_mesh_for_record(mesh_long, record_id)
-    finally:
-        if abs(float(cmds.currentTime(query=True)) - pose_frame) > 1e-6:
-            cmds.currentTime(pose_frame, edit=True)
-
-    # 190F ポーズ形状のままヒストリをベイク削除してバインド無しの純粋ポリゴンメッシュへ固定する
-    need_reparent = model_edit_core._has_reparentable_children(mesh_long)
-    dummy = common.TemporaryReparent().main(mode="create") if need_reparent else None
-    try:
-        if need_reparent and dummy is not None:
-            common.TemporaryReparent().main(mesh_long, dummyParent=dummy, mode="cut")
-
-        cmds.delete(mesh_long, constructionHistory=True)
-        model_edit_core._cleanup_unused_intermediate_shapes(mesh_long)
-        model_edit_core._safe_freeze_transform(mesh_long)
-    finally:
-        if need_reparent and dummy is not None:
-            try:
-                common.TemporaryReparent().main(mesh_long, dummyParent=dummy, mode="parent")
-            except Exception:
-                pass
-            try:
-                common.TemporaryReparent().main(dummyParent=dummy, mode="delete")
-            except Exception:
-                pass
-
-    # リネーム・親子移動追跡用の一時属性を付与する
-    storage.tag_mesh_with_record_id(mesh_long, record_id)
-
-    payload = {
-        "version": 1,
-        "record_id": record_id,
-        "mesh_short": mesh_long.split("|")[-1],
-        "mesh_long": mesh_long,
-        "saved_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "status": "editing",
-        "storage": "memory" if use_memory_only else "disk",
-        "pose_frame": pose_frame,
-        "base_frame": base_frame_f,
-        "bbox_diag": float(bbox_diag),
-        "vertex_count": int(pose_geo["vertex_count"]),
-        "influences": influences,
-        "skin_params": skin_params,
-        "lock_weights": lock_weights,
-        "blend_weights": blend_weights,
-        "pose_points": pose_geo["points"],
-        "pose_normals": pose_geo["normals"],
-        "base_points": base_geo["points"],
-        "poly_counts": pose_geo["poly_counts"],
-        "poly_connects": pose_geo["poly_connects"],
-        "pose_joint_matrices": pose_joint_matrices,
-        "base_joint_matrices": base_joint_matrices,
-        "weights": sparse_weights,
-    }
-
-    if use_memory_only:
-        save_path = storage.make_pose_memory_key(record_id)
-        storage.set_pose_memory_payload(save_path, payload)
-    else:
-        storage_dir = storage.active_pose_storage_dir()
-        save_path = os.path.join(storage_dir, storage.make_pose_json_filename(mesh_long, record_id=record_id))
-        storage.save_pose_payload(save_path, payload)
-
     return {
-        "save_path": save_path,
-        "payload": payload,
-        "backup_mesh": backup_mesh_long,
+        "mesh_long": mesh_long,
+        "skin_cluster": skin_cluster,
+        "skin_fn": skin_fn,
+        "inf_dags": inf_dags,
+        "influences": influences,
+        "pose_geo": pose_geo,
+        "bbox_diag": bbox_diag,
+        "pose_joint_matrices": pose_joint_matrices,
+        "sparse_weights": sparse_weights,
+        "blend_weights": blend_weights,
+        "lock_weights": lock_weights,
+        "skin_params": skin_params,
         "other_deformers": other_deformers,
-        "bind_pose_mismatches": bind_pose_mismatches,
     }
+
+
+def _bake_and_record_pose_mesh(snap, base_data, pose_frame, base_frame, use_memory_only):
+    """対象メッシュの記録保存を先に完了してから現在ポーズ形状で固定・解除する（失敗時ロールバック付き）。"""
+    mesh_long = snap["mesh_long"]
+    record_id = base_data["record_id"]
+    backup_mesh_long = base_data["backup_mesh_long"]
+    tagged = False
+    save_path = None
+    try:
+        pose_geo = snap["pose_geo"]
+        payload = {
+            "version": 1,
+            "record_id": record_id,
+            "mesh_short": mesh_long.split("|")[-1],
+            "mesh_long": mesh_long,
+            "saved_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "status": "editing",
+            "storage": "memory" if use_memory_only else "disk",
+            "pose_frame": float(pose_frame),
+            "base_frame": float(base_frame),
+            "bbox_diag": float(snap["bbox_diag"]),
+            "vertex_count": int(pose_geo["vertex_count"]),
+            "influences": snap["influences"],
+            "skin_params": snap["skin_params"],
+            "lock_weights": snap["lock_weights"],
+            "blend_weights": snap["blend_weights"],
+            "pose_points": pose_geo["points"],
+            "pose_normals": pose_geo["normals"],
+            "base_points": base_data["base_geo"]["points"],
+            "poly_counts": pose_geo["poly_counts"],
+            "poly_connects": pose_geo["poly_connects"],
+            "pose_joint_matrices": snap["pose_joint_matrices"],
+            "base_joint_matrices": base_data["base_joint_matrices"],
+            "weights": snap["sparse_weights"],
+        }
+
+        # ディスク書き込み失敗時に元スキンクラスタを壊さないよう、記録保存をヒストリ削除より先に行う
+        if use_memory_only:
+            save_path = storage.make_pose_memory_key(record_id)
+            storage.set_pose_memory_payload(save_path, payload)
+        else:
+            storage_dir = storage.active_pose_storage_dir()
+            save_path = os.path.join(
+                storage_dir, storage.make_pose_json_filename(mesh_long, record_id=record_id)
+            )
+            storage.save_pose_payload(save_path, payload)
+
+        need_reparent = model_edit_core._has_reparentable_children(mesh_long)
+        dummy = common.TemporaryReparent().main(mode="create") if need_reparent else None
+        try:
+            if need_reparent and dummy is not None:
+                common.TemporaryReparent().main(mesh_long, dummyParent=dummy, mode="cut")
+
+            cmds.select(clear=True)
+            cmds.delete(mesh_long, constructionHistory=True)
+            model_edit_core._cleanup_unused_intermediate_shapes(mesh_long)
+            model_edit_core._safe_freeze_transform(mesh_long)
+        finally:
+            if need_reparent and dummy is not None:
+                try:
+                    common.TemporaryReparent().main(mesh_long, dummyParent=dummy, mode="parent")
+                except Exception:
+                    pass
+                try:
+                    common.TemporaryReparent().main(dummyParent=dummy, mode="delete")
+                except Exception:
+                    pass
+
+        storage.tag_mesh_with_record_id(mesh_long, record_id)
+        tagged = True
+
+        # 同一メッシュの古い RAM レコードが残っていれば整理し、重複・ステータス不整合を防ぐ
+        storage.cleanup_stale_memory_records_for_mesh(mesh_long, keep_record_id=record_id)
+
+        return {
+            "save_path": save_path,
+            "payload": payload,
+            "backup_mesh": backup_mesh_long,
+            "other_deformers": snap["other_deformers"],
+            "bind_pose_mismatches": base_data["bind_pose_mismatches"],
+        }
+    except Exception:
+        # 途中失敗時は孤児バックアップ・一時属性・未完了レコードを確実にクリーンアップする
+        if tagged:
+            storage.remove_record_id_from_mesh(mesh_long)
+        if save_path:
+            if storage.is_pose_memory_path(save_path):
+                storage.delete_pose_memory_record(save_path)
+            elif os.path.isfile(save_path):
+                try:
+                    os.remove(save_path)
+                except Exception:
+                    pass
+        if backup_mesh_long:
+            storage.remove_backup_mesh_for_record(record_id)
+        raise
+
+
+def start_pose_edit_for_meshes(
+    mesh_longs,
+    base_frame=0.0,
+    use_memory_only_map=None,
+    on_other_deformers="abort",
+    on_bind_pose_mismatch="abort",
+    progress_callback=None,
+):
+    """複数メッシュの 2 姿勢退避・バックアップを最小フレーム移動（1 往復）で一括実行する。"""
+    def _notify(ratio, msg, cur_item=0):
+        if progress_callback is not None:
+            try:
+                progress_callback(float(ratio), msg, int(cur_item))
+            except Exception:
+                pass
+
+    targets = [m for m in (mesh_longs or []) if m]
+    if not targets:
+        return {"started": [], "errors": []}
+
+    pose_frame = float(cmds.currentTime(query=True))
+    base_frame_f = float(base_frame)
+    mem_map = use_memory_only_map if isinstance(use_memory_only_map, dict) else {}
+    total_cnt = len(targets)
+    started = []
+    errors = []
+
+    with _suspend_auto_keyframe():
+        # ポーズフレーム上で全対象メッシュのスナップショットを一括取得する
+        snaps = []
+        for idx, mesh_long in enumerate(targets):
+            short_n = mesh_long.split("|")[-1]
+            _notify(0.30 * (float(idx) / float(total_cnt)), short_n, idx + 1)
+            try:
+                snaps.append(_capture_mesh_pose_snapshot(mesh_long, on_other_deformers=on_other_deformers))
+            except Exception as exc:
+                errors.append("{0}: {1}".format(short_n, exc))
+
+        if not snaps:
+            return {"started": [], "errors": errors}
+
+        # 基準フレーム（0F）へ 1 回だけ移動して全対象メッシュの基準姿勢とバックアップを取得する
+        base_entries = []
+        try:
+            if abs(pose_frame - base_frame_f) > 1e-6:
+                cmds.currentTime(base_frame_f, edit=True)
+
+            snap_total = len(snaps)
+            for idx, snap in enumerate(snaps):
+                mesh_long = snap["mesh_long"]
+                short_n = mesh_long.split("|")[-1]
+                _notify(0.30 + 0.35 * (float(idx) / float(snap_total)), short_n, idx + 1)
+                record_id = storage.make_pose_record_id()
+                backup_mesh_long = None
+                try:
+                    base_geo = get_mesh_geometry_om2(mesh_long)
+                    if base_geo["vertex_count"] != snap["pose_geo"]["vertex_count"]:
+                        raise RuntimeError("Vertex count differs between pose frame and base frame.")
+                    base_joint_matrices = [get_joint_world_matrix_flat16_om2(j) for j in snap["influences"]]
+
+                    bind_pose_mismatches = check_bind_pose_mismatch(
+                        snap["skin_fn"],
+                        snap["inf_dags"],
+                        base_joint_matrices,
+                        bbox_diag=snap["bbox_diag"],
+                    )
+                    if bind_pose_mismatches and on_bind_pose_mismatch == "abort":
+                        jnames = ", ".join(m["joint"].split("|")[-1] for m in bind_pose_mismatches[:5])
+                        raise RuntimeError(
+                            "Bind pose does not match base frame {0}: {1}".format(base_frame_f, jnames)
+                        )
+
+                    backup_mesh_long = storage.create_backup_mesh_for_record(mesh_long, record_id)
+                    base_entries.append((
+                        snap,
+                        {
+                            "record_id": record_id,
+                            "base_geo": base_geo,
+                            "base_joint_matrices": base_joint_matrices,
+                            "bind_pose_mismatches": bind_pose_mismatches,
+                            "backup_mesh_long": backup_mesh_long,
+                        },
+                    ))
+                except Exception as exc:
+                    if backup_mesh_long:
+                        storage.remove_backup_mesh_for_record(record_id)
+                    errors.append("{0}: {1}".format(short_n, exc))
+        finally:
+            if abs(float(cmds.currentTime(query=True)) - pose_frame) > 1e-6:
+                cmds.currentTime(pose_frame, edit=True)
+
+        # ポーズフレームへ戻った状態で全成功候補を固定・記録する
+        entry_total = max(1, len(base_entries))
+        for idx, (snap, base_data) in enumerate(base_entries):
+            mesh_long = snap["mesh_long"]
+            short_n = mesh_long.split("|")[-1]
+            _notify(0.65 + 0.35 * (float(idx) / float(entry_total)), short_n, idx + 1)
+            use_mem = bool(mem_map.get(mesh_long, False))
+            try:
+                res = _bake_and_record_pose_mesh(
+                    snap, base_data, pose_frame, base_frame_f, use_mem
+                )
+                started.append(res)
+            except Exception as exc:
+                errors.append("{0}: {1}".format(short_n, exc))
+            _notify(0.65 + 0.35 * (float(idx + 1) / float(entry_total)), short_n, idx + 1)
+
+    return {"started": started, "errors": errors}
+
+
+def start_pose_edit_for_mesh(
+    mesh_long,
+    base_frame=0.0,
+    use_memory_only=False,
+    on_other_deformers="abort",
+    on_bind_pose_mismatch="abort",
+):
+    """対象メッシュの 2 姿勢（現在ポーズ＆基準 Aポーズ）を退避し、現在フレームのポーズ形状で固定解除する。"""
+    batch_res = start_pose_edit_for_meshes(
+        [mesh_long],
+        base_frame=base_frame,
+        use_memory_only_map={mesh_long: bool(use_memory_only)},
+        on_other_deformers=on_other_deformers,
+        on_bind_pose_mismatch=on_bind_pose_mismatch,
+    )
+    if batch_res["started"]:
+        return batch_res["started"][0]
+    err_msg = batch_res["errors"][0] if batch_res["errors"] else "Failed to start pose edit: {0}".format(mesh_long)
+    raise RuntimeError(err_msg)
 
 
 def _evaluate_dq_pattern_b_residual(mesh_long, edited_pose_points, pose_frame, base_frame, bbox_diag):
@@ -823,18 +1031,21 @@ def _evaluate_dq_pattern_b_residual(mesh_long, edited_pose_points, pose_frame, b
     tol = max(5e-4, 1e-3 * float(bbox_diag))
     exceeded_count = 0
     max_residual = 0.0
-    try:
-        cmds.currentTime(float(pose_frame), edit=True)
-        eval_geo = get_mesh_geometry_om2(mesh_long)
-        if eval_geo["vertex_count"] == len(edited_pose_points):
-            for p_eval, p_edit in zip(eval_geo["points"], edited_pose_points):
-                d = math_utils.vec_len(math_utils.vec_sub(p_eval, p_edit))
-                if d > max_residual:
-                    max_residual = d
-                if d > tol:
-                    exceeded_count += 1
-    finally:
-        cmds.currentTime(float(base_frame if abs(prev_time - float(base_frame)) < 1e-6 else prev_time), edit=True)
+    with _suspend_auto_keyframe():
+        try:
+            cmds.currentTime(float(pose_frame), edit=True)
+            eval_geo = get_mesh_geometry_om2(mesh_long)
+            if eval_geo["vertex_count"] == len(edited_pose_points):
+                for p_eval, p_edit in zip(eval_geo["points"], edited_pose_points):
+                    d = math_utils.vec_len(math_utils.vec_sub(p_eval, p_edit))
+                    if d > max_residual:
+                        max_residual = d
+                    if d > tol:
+                        exceeded_count += 1
+        finally:
+            restore_t = float(base_frame if abs(prev_time - float(base_frame)) < 1e-6 else prev_time)
+            if abs(float(cmds.currentTime(query=True)) - restore_t) > 1e-6:
+                cmds.currentTime(restore_t, edit=True)
     return {
         "tolerance": tol,
         "exceeded_count": exceeded_count,
@@ -842,15 +1053,8 @@ def _evaluate_dq_pattern_b_residual(mesh_long, edited_pose_points, pose_frame, b
     }
 
 
-def finish_pose_edit_and_restore(
-    mesh_long,
-    payload,
-    smooth_iters=0,
-    clean_orphaned_bind_pose=True,
-    progress_callback=None,
-    cleanup_backup=True,
-):
-    """ポーズ空間で修正されたメッシュを Aポーズ（0F）へハイブリッド逆スキニング変換し、再バインド＆属性復元を行う。"""
+def prepare_pose_inverse_restore(mesh_long, payload, progress_callback=None):
+    """ポーズフレーム上で形状・法線を採取し、0F 基準座標への逆算計算のみを完了した plan 辞書を返す。"""
     def _notify(sub_ratio, stage_key):
         if progress_callback is not None:
             try:
@@ -965,7 +1169,7 @@ def finish_pose_edit_and_restore(
         used_method = "pattern_b_surface_inverse"
         spatial_hash = math_utils.SpatialVertexHash(orig_pose_points, orig_pose_normals, bbox_diag)
 
-        # 190F 元ポリゴン形状を DAG や Outliner を汚さないインメモリ MFnMeshData で構築する
+        # 元ポーズポリゴン形状を DAG や Outliner を汚さないインメモリ MFnMeshData で構築する
         mesh_data_obj = om2.MFnMeshData().create()
         om_ref_pts = om2.MPointArray([om2.MPoint(p[0], p[1], p[2]) for p in orig_pose_points])
         ref_mesh_fn = om2.MFnMesh()
@@ -1048,113 +1252,205 @@ def finish_pose_edit_and_restore(
         if any((not math.isfinite(c)) for c in pt):
             raise RuntimeError("Non-finite coordinate generated at vertex {0}".format(vid))
 
-    # 基準フレーム（0F・Aポーズ）へ移動し、0F ボーン姿勢ズレ照合を行う
-    _notify(0.65, "switch_base_frame")
-    cmds.currentTime(base_frame, edit=True)
-    drifted_base_joints = check_base_joint_pose_drift(
-        saved_infs, payload.get("base_joint_matrices") or [], bbox_diag=bbox_diag
-    )
+    return {
+        "mesh_long": mesh_long,
+        "payload": payload,
+        "saved_infs": saved_infs,
+        "resolved_infs": resolved_infs,
+        "missing_infs": missing_infs,
+        "base_frame": base_frame,
+        "pose_frame": pose_frame,
+        "bbox_diag": bbox_diag,
+        "skin_params": skin_params,
+        "skinning_method": skinning_method,
+        "maintain_max": maintain_max,
+        "max_infs": max_infs,
+        "deform_user_normals": deform_user_normals,
+        "orig_vtx_count": orig_vtx_count,
+        "new_vtx_count": new_vtx_count,
+        "is_pattern_a": is_pattern_a,
+        "used_method": used_method,
+        "edited_pose_points": edited_pose_points,
+        "computed_base_points": computed_base_points,
+        "out_sparse_weights": out_sparse_weights,
+        "out_blend_weights": out_blend_weights,
+        "pre_locked_normals": pre_locked_normals,
+        "vtx_l_mats": vtx_l_mats,
+        "moved_vids": moved_vids,
+        "exact_match_vids": exact_match_vids,
+        "tikhonov_count": tikhonov_count,
+        "clamped_count": clamped_count,
+        "thin_fallback_count": thin_fallback_count,
+    }
 
-    # 対象メッシュの頂点座標を OpenMaya MSpace.kWorld でインプレース更新する（UV・マテリアル・カラーセット保持）
-    _notify(0.72, "apply_base_geometry")
-    shape_dag = model_edit_core._get_visible_mesh_dag(mesh_long)
-    mesh_fn = om2.MFnMesh(shape_dag)
-    om_base_pts = om2.MPointArray([om2.MPoint(p[0], p[1], p[2]) for p in computed_base_points])
-    mesh_fn.setPoints(om_base_pts, om2.MSpace.kWorld)
 
-    # ロック法線を復元・逆変換する
-    backup_mesh_long = storage.find_backup_mesh_for_record(payload.get("record_id"))
-    _apply_locked_normals_after_base_update(
-        mesh_long=mesh_long,
-        is_pattern_a=is_pattern_a,
-        deform_user_normals=deform_user_normals,
-        moved_vids_set=set(moved_vids),
-        vtx_l_mats=vtx_l_mats,
-        backup_mesh_long=backup_mesh_long,
-        exact_match_vids_set=exact_match_vids,
-        pre_locked_normals=pre_locked_normals,
-    )
-    model_edit_core._safe_freeze_transform(mesh_long)
-
-    # 他メッシュ使用中の bindPose は残しつつ真に孤立した bindPose のみ整理する
-    cleaned_poses = 0
-    if clean_orphaned_bind_pose:
-        cleaned_poses = len(rig_cleanup_helper.cleanup_orphaned_bind_poses(resolved_infs))
-
-    # 0F（Aポーズ）で再バインドする
-    _notify(0.80, "rebind")
-    need_reparent = model_edit_core._has_reparentable_children(mesh_long)
-    dummy = common.TemporaryReparent().main(mode="create") if need_reparent else None
-    try:
-        if need_reparent and dummy is not None:
-            common.TemporaryReparent().main(mesh_long, dummyParent=dummy, mode="cut")
-        skin_cluster = _create_skin_cluster_for_restore(resolved_infs, mesh_long, skin_params)
-    finally:
-        if need_reparent and dummy is not None:
+def commit_pose_inverse_restore(
+    plan,
+    smooth_iters=0,
+    clean_orphaned_bind_pose=True,
+    progress_callback=None,
+    cleanup_backup=True,
+    switch_frame=True,
+    evaluate_dq_residual=True,
+):
+    """事前計算済み plan を 0F 基準メッシュへ適用し、再バインド・ウェイト復元・整合検証を行う。"""
+    def _notify(sub_ratio, stage_key):
+        if progress_callback is not None:
             try:
-                common.TemporaryReparent().main(mesh_long, dummyParent=dummy, mode="parent")
-            except Exception:
-                pass
-            try:
-                common.TemporaryReparent().main(dummyParent=dummy, mode="delete")
+                progress_callback(float(sub_ratio), stage_key)
             except Exception:
                 pass
 
-    # ウェイト・Weight Blended blendWeights・envelope・deformUserNormals・liw ロックを一括復元する
-    _notify(0.88, "apply_weights")
-    _write_skin_weights_and_blend_om2(mesh_long, skin_cluster, payload, out_sparse_weights, out_blend_weights)
+    mesh_long = plan["mesh_long"]
+    payload = plan["payload"]
+    base_frame = plan["base_frame"]
+    pose_frame = plan["pose_frame"]
+    bbox_diag = plan["bbox_diag"]
+    resolved_infs = plan["resolved_infs"]
+    saved_infs = plan["saved_infs"]
+    skin_params = plan["skin_params"]
+    skinning_method = plan["skinning_method"]
+    new_vtx_count = plan["new_vtx_count"]
+    moved_vids = plan["moved_vids"]
+    is_pattern_a = plan["is_pattern_a"]
 
-    if smooth_iters > 0 and moved_vids:
-        _notify(0.92, "smooth")
-        _apply_smooth_on_changed_vertices(
-            mesh_long, skin_cluster, moved_vids, smooth_iters, maintain_max, max_infs
+    if not cmds.objExists(mesh_long):
+        raise RuntimeError("Target mesh does not exist: {0}".format(mesh_long))
+
+    with _suspend_auto_keyframe():
+        if switch_frame:
+            _notify(0.65, "switch_base_frame")
+            if abs(float(cmds.currentTime(query=True)) - float(base_frame)) > 1e-6:
+                cmds.currentTime(base_frame, edit=True)
+
+        drifted_base_joints = check_base_joint_pose_drift(
+            saved_infs, payload.get("base_joint_matrices") or [], bbox_diag=bbox_diag
         )
 
-    # DQ / Weight Blended のパターン B 時は順方向再評価で近似残差を計測する
-    dq_residual_info = None
-    if (not is_pattern_a) and skinning_method in (1, 2):
-        _notify(0.95, "dq_residual_check")
-        dq_residual_info = _evaluate_dq_pattern_b_residual(
-            mesh_long, edited_pose_points, pose_frame, base_frame, bbox_diag
+        # 対象メッシュの頂点座標を OpenMaya MSpace.kWorld でインプレース更新する（UV・マテリアル・カラーセット保持）
+        _notify(0.72, "apply_base_geometry")
+        shape_dag = model_edit_core._get_visible_mesh_dag(mesh_long)
+        mesh_fn = om2.MFnMesh(shape_dag)
+        om_base_pts = om2.MPointArray([om2.MPoint(p[0], p[1], p[2]) for p in plan["computed_base_points"]])
+        mesh_fn.setPoints(om_base_pts, om2.MSpace.kWorld)
+
+        # ロック法線を復元・逆変換する
+        backup_mesh_long = storage.find_backup_mesh_for_record(payload.get("record_id"))
+        _apply_locked_normals_after_base_update(
+            mesh_long=mesh_long,
+            is_pattern_a=is_pattern_a,
+            deform_user_normals=plan["deform_user_normals"],
+            moved_vids_set=set(moved_vids),
+            vtx_l_mats=plan["vtx_l_mats"],
+            backup_mesh_long=backup_mesh_long,
+            exact_match_vids_set=plan["exact_match_vids"],
+            pre_locked_normals=plan["pre_locked_normals"],
+        )
+        model_edit_core._safe_freeze_transform(mesh_long)
+
+        # 他メッシュ使用中の bindPose は残しつつ真に孤立した bindPose のみ整理する
+        cleaned_poses = 0
+        if clean_orphaned_bind_pose:
+            cleaned_poses = len(rig_cleanup_helper.cleanup_orphaned_bind_poses(resolved_infs))
+
+        # 基準フレーム（Aポーズ）で再バインドする
+        _notify(0.80, "rebind")
+        need_reparent = model_edit_core._has_reparentable_children(mesh_long)
+        dummy = common.TemporaryReparent().main(mode="create") if need_reparent else None
+        try:
+            if need_reparent and dummy is not None:
+                common.TemporaryReparent().main(mesh_long, dummyParent=dummy, mode="cut")
+            cmds.select(clear=True)
+            skin_cluster = _create_skin_cluster_for_restore(resolved_infs, mesh_long, skin_params)
+        finally:
+            if need_reparent and dummy is not None:
+                try:
+                    common.TemporaryReparent().main(mesh_long, dummyParent=dummy, mode="parent")
+                except Exception:
+                    pass
+                try:
+                    common.TemporaryReparent().main(dummyParent=dummy, mode="delete")
+                except Exception:
+                    pass
+
+        # ウェイト・Weight Blended blendWeights・envelope・deformUserNormals・liw ロックを一括復元する
+        _notify(0.88, "apply_weights")
+        _write_skin_weights_and_blend_om2(
+            mesh_long, skin_cluster, payload, plan["out_sparse_weights"], plan["out_blend_weights"]
         )
 
-    # Viewport 2.0 同期＆完了時の整合検証
-    try:
-        final_shape_dag = model_edit_core._get_visible_mesh_dag(mesh_long)
-        omr.MRenderer.setGeometryDrawDirty(final_shape_dag.node())
-        cmds.dgdirty(final_shape_dag.fullPathName())
-    except Exception:
-        pass
+        if smooth_iters > 0 and moved_vids:
+            _notify(0.92, "smooth")
+            _apply_smooth_on_changed_vertices(
+                mesh_long, skin_cluster, moved_vids, smooth_iters, plan["maintain_max"], plan["max_infs"]
+            )
 
-    verified_sc = model_edit_core._get_skin_cluster(mesh_long)
-    if not verified_sc or not cmds.objExists(verified_sc):
-        raise RuntimeError("SkinCluster verification failed after pose restore: {0}".format(mesh_long))
-    final_geo = get_mesh_geometry_om2(mesh_long)
-    if final_geo["vertex_count"] != new_vtx_count:
-        raise RuntimeError("Vertex count mismatch after pose restore: {0}".format(mesh_long))
+        # DQ / Weight Blended のパターン B 時は順方向再評価で近似残差を計測する
+        dq_residual_info = None
+        if evaluate_dq_residual and (not is_pattern_a) and skinning_method in (1, 2):
+            _notify(0.95, "dq_residual_check")
+            dq_residual_info = _evaluate_dq_pattern_b_residual(
+                mesh_long, plan["edited_pose_points"], pose_frame, base_frame, bbox_diag
+            )
 
-    # 一時識別属性を削除し、必要なら非表示バックアップ複製もここで削除する
-    storage.remove_record_id_from_mesh(mesh_long)
-    if cleanup_backup:
-        storage.remove_backup_mesh_for_record(payload.get("record_id"))
+        # Viewport 2.0 同期＆完了時の整合検証
+        try:
+            final_shape_dag = model_edit_core._get_visible_mesh_dag(mesh_long)
+            omr.MRenderer.setGeometryDrawDirty(final_shape_dag.node())
+            cmds.dgdirty(final_shape_dag.fullPathName())
+        except Exception:
+            pass
+
+        verified_sc = model_edit_core._get_skin_cluster(mesh_long)
+        if not verified_sc or not cmds.objExists(verified_sc):
+            raise RuntimeError("SkinCluster verification failed after pose restore: {0}".format(mesh_long))
+        final_geo = get_mesh_geometry_om2(mesh_long)
+        if final_geo["vertex_count"] != new_vtx_count:
+            raise RuntimeError("Vertex count mismatch after pose restore: {0}".format(mesh_long))
+
+        # 一時識別属性を削除し、必要なら非表示バックアップ複製もここで削除する
+        storage.remove_record_id_from_mesh(mesh_long)
+        if cleanup_backup:
+            storage.remove_backup_mesh_for_record(payload.get("record_id"))
 
     _notify(1.0, "done")
     return {
         "skin_cluster": verified_sc,
-        "orig_vtx_count": orig_vtx_count,
+        "orig_vtx_count": plan["orig_vtx_count"],
         "new_vtx_count": new_vtx_count,
-        "method": used_method,
+        "method": plan["used_method"],
         "is_pattern_a": is_pattern_a,
         "moved_count": len(moved_vids),
-        "exact_protected_count": len(exact_match_vids),
-        "tikhonov_count": tikhonov_count,
-        "clamped_count": clamped_count,
-        "thin_fallback_count": thin_fallback_count,
-        "missing_infs": missing_infs,
+        "exact_protected_count": len(plan["exact_match_vids"]),
+        "tikhonov_count": plan["tikhonov_count"],
+        "clamped_count": plan["clamped_count"],
+        "thin_fallback_count": plan["thin_fallback_count"],
+        "missing_infs": plan["missing_infs"],
         "cleaned_poses": cleaned_poses,
         "drifted_base_joints": drifted_base_joints,
         "dq_residual_info": dq_residual_info,
     }
+
+
+def finish_pose_edit_and_restore(
+    mesh_long,
+    payload,
+    smooth_iters=0,
+    clean_orphaned_bind_pose=True,
+    progress_callback=None,
+    cleanup_backup=True,
+):
+    """ポーズ空間で修正されたメッシュを Aポーズ（0F）へハイブリッド逆スキニング変換し、再バインド＆属性復元を行う。"""
+    plan = prepare_pose_inverse_restore(mesh_long, payload, progress_callback=progress_callback)
+    return commit_pose_inverse_restore(
+        plan,
+        smooth_iters=smooth_iters,
+        clean_orphaned_bind_pose=clean_orphaned_bind_pose,
+        progress_callback=progress_callback,
+        cleanup_backup=cleanup_backup,
+        switch_frame=True,
+        evaluate_dq_residual=True,
+    )
 
 
 def discard_pose_edit_and_restore(mesh_long, payload):
@@ -1163,121 +1459,139 @@ def discard_pose_edit_and_restore(mesh_long, payload):
         raise RuntimeError("Target mesh does not exist: {0}".format(mesh_long))
 
     base_frame = float(payload.get("base_frame", 0.0))
-    cmds.currentTime(base_frame, edit=True)
-
     saved_infs = payload.get("influences") or []
     resolved_infs, missing_infs = model_edit_core._resolve_existing_influences(saved_infs)
     if not resolved_infs:
         raise RuntimeError("None of the recorded influences exist in the scene.")
 
     record_id = payload.get("record_id") or ""
-    bak_mesh = storage.find_backup_mesh_for_record(record_id)
-    restored_from_backup = False
+    with _suspend_auto_keyframe():
+        if abs(float(cmds.currentTime(query=True)) - base_frame) > 1e-6:
+            cmds.currentTime(base_frame, edit=True)
 
-    if bak_mesh and cmds.objExists(bak_mesh):
-        # 親グループ・アウトライナー順・オブジェクト名を維持したままバックアップ複製でジオメトリを丸ごと復元する
-        parents = cmds.listRelatives(mesh_long, parent=True, fullPath=True) or []
-        parent_long = parents[0] if parents else None
-        sib_idx = model_edit_core._get_outliner_sibling_index(mesh_long)
-        orig_short = mesh_long.split("|")[-1]
-        member_sets = model_edit_core._get_mesh_object_sets(mesh_long)
+        bak_mesh = storage.find_backup_mesh_for_record(record_id)
+        restored_from_backup = False
 
-        # 元メッシュの子ノードがあれば一時退避する
-        children = cmds.listRelatives(mesh_long, children=True, type=("transform", "joint"), fullPath=True) or []
-        temp_child_grp = None
-        if children:
-            temp_child_grp = cmds.group(empty=True, name="siwePoseDiscardChildTmp")
-            for ch in children:
-                try:
-                    cmds.parent(ch, temp_child_grp)
-                except Exception:
-                    pass
-
-        cmds.delete(mesh_long)
-        if parent_long and cmds.objExists(parent_long):
-            moved = cmds.parent(bak_mesh, parent_long)[0]
-        else:
-            moved = cmds.parent(bak_mesh, world=True)[0]
-        restored_node = cmds.rename(moved, orig_short)
-        mesh_long = (cmds.ls(restored_node, long=True) or [restored_node])[0]
-        try:
-            cmds.setAttr(mesh_long + ".visibility", True)
-        except Exception:
-            pass
-        if cmds.attributeQuery(storage.BACKUP_FOR_ID_ATTR, node=mesh_long, exists=True):
-            try:
-                cmds.deleteAttr("{0}.{1}".format(mesh_long, storage.BACKUP_FOR_ID_ATTR))
-            except Exception:
-                pass
-        if sib_idx >= 0:
-            try:
-                cur_idx = model_edit_core._get_outliner_sibling_index(mesh_long)
-                if cur_idx >= 0 and cur_idx != sib_idx:
-                    cmds.reorder(mesh_long, relative=(sib_idx - cur_idx))
-            except Exception:
-                pass
-        if temp_child_grp and cmds.objExists(temp_child_grp):
-            saved_ch = cmds.listRelatives(temp_child_grp, children=True, fullPath=True) or []
-            for ch in saved_ch:
-                try:
-                    cmds.parent(ch, mesh_long)
-                except Exception:
-                    pass
-            try:
-                cmds.delete(temp_child_grp)
-            except Exception:
-                pass
-        for s_name in member_sets:
-            if cmds.objExists(s_name):
-                try:
-                    cmds.sets(mesh_long, edit=True, forceElement=s_name)
-                except Exception:
-                    pass
-        storage._cleanup_empty_backup_group()
-        restored_from_backup = True
-    else:
-        # バックアップが無い場合のみ 0F 頂点座標・トポロジから再構築するフォールバック
-        try:
-            cmds.delete(mesh_long, constructionHistory=True)
-        except Exception:
-            pass
-        cur_geo = get_mesh_geometry_om2(mesh_long)
-        if cur_geo["vertex_count"] == int(payload.get("vertex_count", 0)):
-            om_pts = om2.MPointArray([om2.MPoint(p[0], p[1], p[2]) for p in payload["base_points"]])
-            cur_geo["mesh_fn"].setPoints(om_pts, om2.MSpace.kWorld)
-        else:
+        if bak_mesh and cmds.objExists(bak_mesh):
+            # 親グループ・アウトライナー順・オブジェクト名を維持したままバックアップ複製でジオメトリを丸ごと復元する
             parents = cmds.listRelatives(mesh_long, parent=True, fullPath=True) or []
+            parent_long = parents[0] if parents else None
+            sib_idx = model_edit_core._get_outliner_sibling_index(mesh_long)
             orig_short = mesh_long.split("|")[-1]
-            cmds.delete(mesh_long)
-            new_xform = cmds.createNode("transform", name=orig_short, parent=parents[0] if parents else None)
-            sel = om2.MSelectionList()
-            sel.add(new_xform)
-            om_pts = om2.MPointArray([om2.MPoint(p[0], p[1], p[2]) for p in payload["base_points"]])
-            om2.MFnMesh().create(om_pts, payload["poly_counts"], payload["poly_connects"], parent=sel.getDependNode(0))
-            mesh_long = (cmds.ls(new_xform, long=True) or [new_xform])[0]
+            member_sets = model_edit_core._get_mesh_object_sets(mesh_long)
 
-    # 元の 0F スキン設定とウェイトを再バインド復元する
-    skin_params = payload.get("skin_params") or {}
-    need_reparent = model_edit_core._has_reparentable_children(mesh_long)
-    dummy = common.TemporaryReparent().main(mode="create") if need_reparent else None
-    try:
-        if need_reparent and dummy is not None:
-            common.TemporaryReparent().main(mesh_long, dummyParent=dummy, mode="cut")
-        sc = _create_skin_cluster_for_restore(resolved_infs, mesh_long, skin_params)
-    finally:
-        if need_reparent and dummy is not None:
+            # 元メッシュの子ノードがあれば一時退避する
+            children = cmds.listRelatives(mesh_long, children=True, type=("transform", "joint"), fullPath=True) or []
+            temp_child_grp = None
+            if children:
+                temp_child_grp = cmds.group(empty=True, name="siwePoseDiscardChildTmp")
+                for ch in children:
+                    try:
+                        cmds.parent(ch, temp_child_grp)
+                    except Exception:
+                        pass
+
+            cmds.delete(mesh_long)
+            if parent_long and cmds.objExists(parent_long):
+                moved = cmds.parent(bak_mesh, parent_long)[0]
+            else:
+                moved = cmds.parent(bak_mesh, world=True)[0]
+            restored_node = cmds.rename(moved, orig_short)
+            mesh_long = (cmds.ls(restored_node, long=True) or [restored_node])[0]
             try:
-                common.TemporaryReparent().main(mesh_long, dummyParent=dummy, mode="parent")
+                vis_shapes = cmds.listRelatives(mesh_long, shapes=True, noIntermediate=True, type="mesh", fullPath=True) or []
+                if vis_shapes:
+                    target_sh_name = orig_short.split(":")[-1] + "Shape"
+                    if vis_shapes[0].split("|")[-1] != target_sh_name:
+                        cmds.rename(vis_shapes[0], target_sh_name)
             except Exception:
                 pass
             try:
-                common.TemporaryReparent().main(dummyParent=dummy, mode="delete")
+                cmds.setAttr(mesh_long + ".visibility", True)
             except Exception:
                 pass
-    _write_skin_weights_and_blend_om2(
-        mesh_long, sc, payload, payload.get("weights") or [], payload.get("blend_weights")
-    )
-    storage.remove_record_id_from_mesh(mesh_long)
+            if cmds.attributeQuery(storage.BACKUP_FOR_ID_ATTR, node=mesh_long, exists=True):
+                try:
+                    cmds.deleteAttr("{0}.{1}".format(mesh_long, storage.BACKUP_FOR_ID_ATTR))
+                except Exception:
+                    pass
+            if sib_idx >= 0:
+                try:
+                    cur_idx = model_edit_core._get_outliner_sibling_index(mesh_long)
+                    if cur_idx >= 0 and cur_idx != sib_idx:
+                        cmds.reorder(mesh_long, relative=(sib_idx - cur_idx))
+                except Exception:
+                    pass
+            if temp_child_grp and cmds.objExists(temp_child_grp):
+                saved_ch = cmds.listRelatives(temp_child_grp, children=True, fullPath=True) or []
+                for ch in saved_ch:
+                    try:
+                        cmds.parent(ch, mesh_long)
+                    except Exception:
+                        pass
+                try:
+                    cmds.delete(temp_child_grp)
+                except Exception:
+                    pass
+            for s_name in member_sets:
+                if cmds.objExists(s_name):
+                    try:
+                        cmds.sets(mesh_long, edit=True, forceElement=s_name)
+                    except Exception:
+                        pass
+            storage._cleanup_empty_backup_group()
+            restored_from_backup = True
+        else:
+            # バックアップが無い場合のみ 0F 頂点座標・トポロジから再構築するフォールバック
+            try:
+                cmds.delete(mesh_long, constructionHistory=True)
+            except Exception:
+                pass
+            cur_geo = get_mesh_geometry_om2(mesh_long)
+            if cur_geo["vertex_count"] == int(payload.get("vertex_count", 0)):
+                om_pts = om2.MPointArray([om2.MPoint(p[0], p[1], p[2]) for p in payload["base_points"]])
+                cur_geo["mesh_fn"].setPoints(om_pts, om2.MSpace.kWorld)
+            else:
+                parents = cmds.listRelatives(mesh_long, parent=True, fullPath=True) or []
+                orig_short = mesh_long.split("|")[-1]
+                cmds.delete(mesh_long)
+                new_xform = cmds.createNode("transform", name=orig_short, parent=parents[0] if parents else None)
+                sel = om2.MSelectionList()
+                sel.add(new_xform)
+                om_pts = om2.MPointArray([om2.MPoint(p[0], p[1], p[2]) for p in payload["base_points"]])
+                om2.MFnMesh().create(om_pts, payload["poly_counts"], payload["poly_connects"], parent=sel.getDependNode(0))
+                mesh_long = (cmds.ls(new_xform, long=True) or [new_xform])[0]
+
+        # 元の 0F スキン設定とウェイトを再バインド復元する
+        skin_params = payload.get("skin_params") or {}
+        need_reparent = model_edit_core._has_reparentable_children(mesh_long)
+        dummy = common.TemporaryReparent().main(mode="create") if need_reparent else None
+        try:
+            if need_reparent and dummy is not None:
+                common.TemporaryReparent().main(mesh_long, dummyParent=dummy, mode="cut")
+            cmds.select(clear=True)
+            sc = _create_skin_cluster_for_restore(resolved_infs, mesh_long, skin_params)
+        finally:
+            if need_reparent and dummy is not None:
+                try:
+                    common.TemporaryReparent().main(mesh_long, dummyParent=dummy, mode="parent")
+                except Exception:
+                    pass
+                try:
+                    common.TemporaryReparent().main(dummyParent=dummy, mode="delete")
+                except Exception:
+                    pass
+        _write_skin_weights_and_blend_om2(
+            mesh_long, sc, payload, payload.get("weights") or [], payload.get("blend_weights")
+        )
+        try:
+            final_shape_dag = model_edit_core._get_visible_mesh_dag(mesh_long)
+            if final_shape_dag is not None:
+                omr.MRenderer.setGeometryDrawDirty(final_shape_dag.node())
+                cmds.dgdirty(final_shape_dag.fullPathName())
+        except Exception:
+            pass
+        storage.remove_record_id_from_mesh(mesh_long)
 
     return {
         "mesh_long": mesh_long,

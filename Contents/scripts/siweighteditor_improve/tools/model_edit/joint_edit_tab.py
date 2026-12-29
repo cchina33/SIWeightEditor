@@ -426,6 +426,26 @@ class JointEditTabMixin(object):
         mj_opt_row.addStretch(1)
         mirror_jnt_layout.addLayout(mj_opt_row)
 
+        mj_child_row = QHBoxLayout()
+        mj_child_row.setSpacing(6)
+        self.mj_children_chk = QCheckBox(
+            lang.Lang(
+                en="Include child bones (mirror from selected bone down to children)",
+                ja=u"子ボーンもミラー対象に含める（選択ボーンから子階層へ）",
+            ).output()
+        )
+        self.mj_children_chk.setChecked(False)
+        self.mj_children_chk.setToolTip(
+            lang.Lang(
+                en="OFF: Mirrors only the selected joint(s). ON: Mirrors the selected joint(s) and all descendant child joints in parent-to-child order.",
+                ja=u"OFF：選択しているボーンのみミラーします。ON：選択ボーンを起点に配下の子ボーンすべてを親から子の順で連続ミラージョイントします。",
+            ).output()
+        )
+        self.mj_children_chk.toggled.connect(self._on_mj_children_toggled)
+        mj_child_row.addWidget(self.mj_children_chk)
+        mj_child_row.addStretch(1)
+        mirror_jnt_layout.addLayout(mj_child_row)
+
         self.exec_mirror_jnt_but = QPushButton(
             lang.Lang(
                 en="Mirror Selected Joint(s) Only",
@@ -1484,14 +1504,33 @@ class JointEditTabMixin(object):
             error=False,
         )
 
+    def _on_mj_children_toggled(self, checked):
+        """「子ボーンもミラー対象に含める」チェックに応じて実行ボタン表記を切り替える。"""
+        if not hasattr(self, "exec_mirror_jnt_but"):
+            return
+        if checked:
+            self.exec_mirror_jnt_but.setText(
+                lang.Lang(
+                    en="Mirror Selected Joint(s) + Children",
+                    ja=u"選択ボーン＋子ボーンをミラージョイントを実行",
+                ).output()
+            )
+        else:
+            self.exec_mirror_jnt_but.setText(
+                lang.Lang(
+                    en="Mirror Selected Joint(s) Only",
+                    ja=u"選択ボーンのみミラージョイントを実行",
+                ).output()
+            )
+
     def run_mirror_selected_joints_only(self):
-        """選択しているジョイントのみ（子階層は複製・回転しない）をミラージョイントまたは既存反対側ボーンへ反映する。"""
+        """選択しているジョイント（チェック時は子孫ボーン含む）をミラージョイントまたは既存反対側ボーンへ反映する。"""
         sel_joints = cmds.ls(sl=True, type="joint", long=True) or []
         if not sel_joints:
             self._set_status(
                 lang.Lang(
-                    en="Select one or more joints to mirror (only selected joints will be mirrored).",
-                    ja=u"ミラーするジョイントを選択してください（選択ボーンのみ対象になります）。",
+                    en="Select one or more joints to mirror.",
+                    ja=u"ミラーするジョイントを選択してください。",
                 ).output(),
                 error=True,
             )
@@ -1505,6 +1544,7 @@ class JointEditTabMixin(object):
         update_existing = self.mj_update_existing_chk.isChecked()
         mirror_pos = self.mj_pos_chk.isChecked()
         mirror_orient = self.mj_orient_chk.isChecked()
+        include_children = self.mj_children_chk.isChecked()
 
         if update_existing and not mirror_pos and not mirror_orient:
             self._set_status(
@@ -1518,13 +1558,16 @@ class JointEditTabMixin(object):
 
         # 既存反対側ボーンを更新する場合はスキニング接続中か確認する
         if update_existing:
+            check_src_joints = rig_cleanup_helper.collect_target_joints(include_children=include_children)
             all_joints = cmds.ls(type="joint", long=True) or []
             existing_targets = []
-            for jnt in sel_joints:
+            seen_targets = set()
+            for jnt in check_src_joints:
                 _, ex = rig_cleanup_helper._resolve_mirror_target_name_and_existing(
                     jnt, all_joints, search_str=search_str, replace_str=replace_str
                 )
-                if ex:
+                if ex and ex not in seen_targets:
+                    seen_targets.add(ex)
                     existing_targets.append(ex)
             if existing_targets and not self._confirm_skinned_joints_edit(existing_targets):
                 return
@@ -1540,6 +1583,7 @@ class JointEditTabMixin(object):
                     update_existing=update_existing,
                     mirror_position=mirror_pos,
                     mirror_orientation=mirror_orient,
+                    include_children=include_children,
                     base_storage_dir=_get_storage_dir(),
                 )
             except Exception as exc:
@@ -1556,10 +1600,19 @@ class JointEditTabMixin(object):
         rk_cnt = int(res.get("restored_keys", 0))
         rk_jnts = int(res.get("restored_key_joints", 0))
 
+        mode_label_en = "Selected + Children" if include_children else "Selected Only"
+        mode_label_ja = u"選択＋子ボーン" if include_children else u"選択ボーンのみ"
         short_msg = lang.Lang(
-            en="Mirror Selected Only done ({0} / {1}): Updated {2}, Created {3}, Skipped {4}",
-            ja=u"選択ボーンのみミラー完了（{0} / {1}）: 既存更新 {2} 本 / 新規作成 {3} 本 / スキップ {4} 本",
-        ).output().format(plane, func_mode, upd_cnt, cre_cnt, skp_cnt)
+            en="Mirror ({0}: {1} / {2}) done: Updated {3}, Created {4}, Skipped {5}",
+            ja=u"{0}ミラー完了（{1} / {2}）: 既存更新 {3} 本 / 新規作成 {4} 本 / スキップ {5} 本",
+        ).output().format(
+            mode_label_en if lang.Lang(en="e", ja="j").output() == "e" else mode_label_ja,
+            plane,
+            func_mode,
+            upd_cnt,
+            cre_cnt,
+            skp_cnt,
+        )
         if rk_cnt > 0:
             short_msg += lang.Lang(
                 en=" | Keys restored: {0} ({1} joint(s))",

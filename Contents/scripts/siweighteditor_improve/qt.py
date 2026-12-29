@@ -31,7 +31,7 @@ try:
         MAYA_WIDNOW = shiboken.wrapInstance(int(OpenMayaUI.MQtUtil.mainWindow()), QWidget)
     else:
         MAYA_WIDNOW = shiboken.wrapInstance(long(OpenMayaUI.MQtUtil.mainWindow()), QWidget)
-except:
+except Exception:
     MAYA_WIDNOW = None
     
 #MayaWindow単独取得関数
@@ -330,7 +330,7 @@ class EditorDoubleSpinbox(QDoubleSpinBox):
     def select_box_all(self):
         try:
             self.selectAll()
-        except:
+        except Exception:
             pass
             
     def check_shift_modifiers(self):

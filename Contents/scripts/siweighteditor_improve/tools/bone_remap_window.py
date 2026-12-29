@@ -23,70 +23,12 @@ MAX_PICK_SAMPLE_VERTICES = 128
 MAX_NEARBY_BONES = 8
 
 
-def _short_joint_name(joint_path):
-    """フルパスから表示用の短いボーン名を返す。"""
-    return joint_path.split("|")[-1].split(":")[-1]
-
-
-def _resolve_long_name_cached(node_name, cache):
-    """フルパス名をキャッシュ併用で解決する。"""
-    cached = cache.get(node_name)
-    if cached is not None:
-        return cached
-    if node_name.startswith("|"):
-        cache[node_name] = node_name
-        return node_name
-    try:
-        found = cmds.ls(node_name, long=True) or []
-        resolved = found[0] if found else node_name
-    except Exception:
-        resolved = node_name
-    cache[node_name] = resolved
-    return resolved
-
-
-def _has_viewport_component_selection():
-    """現在のビューポート選択に頂点・エッジ・フェースが含まれるかを返す。"""
-    try:
-        selection = cmds.ls(sl=True, l=True) or []
-    except Exception:
-        return False
-    for item in selection:
-        if any(token in item for token in (".vtx[", ".e[", ".f[")):
-            return True
-    return False
-
-
-def _get_visible_mesh_dag(mesh_path):
-    """メッシュトランスフォームまたはシェイプから中間オブジェクト以外の可視メッシュ DAG を返す。"""
-    try:
-        sel = om2.MSelectionList()
-        sel.add(mesh_path)
-        dag_path = sel.getDagPath(0)
-    except Exception:
-        return None
-
-    if dag_path.node().hasFn(om2.MFn.kMesh):
-        return dag_path
-
-    shape_count = dag_path.numberOfShapesDirectlyBelow()
-    fallback_dag = None
-    for idx in range(shape_count):
-        shape_dag = om2.MDagPath(dag_path)
-        try:
-            shape_dag.extendToShape(idx)
-        except Exception:
-            continue
-        if not shape_dag.node().hasFn(om2.MFn.kMesh):
-            continue
-        if fallback_dag is None:
-            fallback_dag = shape_dag
-        try:
-            if not om2.MFnDagNode(shape_dag).isIntermediateObject:
-                return shape_dag
-        except Exception:
-            return shape_dag
-    return fallback_dag
+from ..helpers.dag import (
+    resolve_long_name_cached as _resolve_long_name_cached,
+    get_visible_mesh_dag as _get_visible_mesh_dag,
+)
+from ..helpers.naming import bare_node_name as _short_joint_name
+from ..helpers.component import has_viewport_component_selection as _has_viewport_component_selection
 
 
 def _compute_centroid_from_vtx_keys(vtx_keys):

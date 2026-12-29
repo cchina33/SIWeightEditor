@@ -325,6 +325,33 @@ class PoseEditTabMixin(object):
         self.pose_return_base_frame_chk.toggled.connect(self._on_pose_prefs_changed)
         step2_layout.addWidget(self.pose_return_base_frame_chk)
 
+        # 完了後に開始フレームへ戻し、「モデル / ボーン修正」の修正開始を自動実行する設定
+        self.pose_auto_start_model_edit_chk = QCheckBox(
+            lang.Lang(
+                en="After finish, move to start pose frame & auto-start 'Model / Bone Edit' (for 0F mirror/edit)",
+                ja=u"完了後に開始フレームへ移動し、「モデル / ボーン修正」の修正開始を自動実行（0F ミラー等へ連携）",
+            ).output()
+        )
+        self.pose_auto_start_model_edit_chk.setChecked(bool(prefs.get("auto_start_model_edit", False)))
+        self.pose_auto_start_model_edit_chk.setToolTip(
+            lang.Lang(
+                en=(
+                    "After inverse restore and rebind, moves to the pose start frame, selects restored mesh(es),\n"
+                    "switches to 'Model / Bone Edit', and automatically runs Start Editing (saves the pose frame,\n"
+                    "then moves to 0F A/T-pose for smooth mirroring and returns to the pose frame on finish)."
+                ),
+                ja=(
+                    u"逆算復元・再バインド完了後にポーズ修正を開始したフレームへ移動し、復元メッシュを選択して\n"
+                    u"「モデル / ボーン修正」タブの修正開始を自動実行します。\n"
+                    u"モデル修正側が元のポーズフレームを記憶したうえで 0F（A/T ポーズ）へ移動・解除するため、\n"
+                    u"そのまま 0F でミラー修正を行い、完了後に元のポーズフレームへ戻れます。"
+                ),
+            ).output()
+        )
+        self.pose_auto_start_model_edit_chk.toggled.connect(self._on_pose_auto_start_model_edit_toggled)
+        step2_layout.addWidget(self.pose_auto_start_model_edit_chk)
+        self._update_pose_finish_frame_options()
+
         finish_btn_row = QHBoxLayout()
         finish_btn_row.setSpacing(6)
 
@@ -409,6 +436,31 @@ class PoseEditTabMixin(object):
             return
         self._on_pose_prefs_changed()
 
+    def _update_pose_finish_frame_options(self):
+        """自動連携チェックボックスの状態に応じて完了後フレーム移動チェックの有効状態を更新する。"""
+        if not hasattr(self, "pose_return_base_frame_chk") or not hasattr(self, "pose_auto_start_model_edit_chk"):
+            return
+        auto_on = bool(self.pose_auto_start_model_edit_chk.isChecked())
+        self.pose_return_base_frame_chk.setEnabled(not auto_on)
+        if auto_on:
+            self.pose_return_base_frame_chk.setToolTip(
+                lang.Lang(
+                    en="Overridden while 'auto-start Model / Bone Edit' is enabled (moves to start pose frame first).",
+                    ja=u"「モデル / ボーン修正を自動実行」が ON の間は、開始フレームへ移動して連携する動作が優先されます。",
+                ).output()
+            )
+        else:
+            self.pose_return_base_frame_chk.setToolTip(
+                lang.Lang(
+                    en="ON: Stays at base A-pose frame (0F).\nOFF: Returns to pose frame if all restored meshes share the same pose frame.",
+                    ja=u"ON：完了後に基準 Aポーズフレーム（0F）へ留まります。\nOFF：全対象が同一ポーズフレームの場合のみ元のポーズフレームへ戻します。",
+                ).output()
+            )
+
+    def _on_pose_auto_start_model_edit_toggled(self, *_args):
+        self._update_pose_finish_frame_options()
+        self._on_pose_prefs_changed()
+
     def _on_pose_prefs_changed(self, *_args):
         if getattr(self, "_syncing_pose_sym_ui", False) or getattr(self, "_syncing_pose_mem_chk", False):
             return
@@ -418,6 +470,11 @@ class PoseEditTabMixin(object):
                 "base_frame": int(self.pose_base_frame_spin.value()),
                 "memory_only": bool(self.pose_memory_only_chk.isChecked()),
                 "return_to_base_frame": bool(self.pose_return_base_frame_chk.isChecked()),
+                "auto_start_model_edit": bool(
+                    self.pose_auto_start_model_edit_chk.isChecked()
+                    if hasattr(self, "pose_auto_start_model_edit_chk")
+                    else False
+                ),
                 "symmetry_enabled": enabled,
                 "symmetry_space": space,
                 "symmetry_axis": axis,
@@ -470,8 +527,15 @@ class PoseEditTabMixin(object):
                 ).output()
             )
 
-    def reload_pose_record_list(self):
+    def reload_pose_record_list(self, preserve_selection=False):
         """ポーズ修正用 JSON / RAM レコード一覧を実シーン照合付きで再読み込みする。"""
+        selected_keys = set()
+        if preserve_selection and hasattr(self, "pose_table") and getattr(self, "_pose_records", None):
+            for rec in self._get_selected_pose_records():
+                key = rec.get("record_id") or pose_storage.normalize_pose_record_key(rec.get("path", ""))
+                if key:
+                    selected_keys.add(key)
+
         self._update_pose_current_frame_label()
         self._pose_records = pose_storage.list_all_pose_records()
         self._update_pose_memory_only_checkbox_state()
@@ -529,6 +593,18 @@ class PoseEditTabMixin(object):
                 if col_idx in (2, 3, 4):
                     item.setTextAlignment(Qt.AlignCenter)
                 self.pose_table.setItem(row_idx, col_idx, item)
+
+            if selected_keys:
+                rec_key = rec.get("record_id") or pose_storage.normalize_pose_record_key(rec.get("path", ""))
+                if rec_key in selected_keys:
+                    self.pose_table.selectRow(row_idx)
+
+        try:
+            vp = self.pose_table.viewport()
+            if vp is not None:
+                vp.update()
+        except Exception:
+            pass
 
     def _get_selected_pose_records(self):
         rows = sorted(set(idx.row() for idx in self.pose_table.selectedIndexes()))
@@ -841,9 +917,48 @@ class PoseEditTabMixin(object):
                 return
             on_other_deformers = "bake_and_remove"
 
-        # バインドポーズ不一致の事前確認（デフォルト中止）
+        # バインドポーズ不一致の事前一括検証（描画停止前に 1 回だけ確認ダイアログを出す）
         on_bind_pose_mismatch = "abort"
+        bp_hits = pose_core.check_bind_pose_mismatches_for_meshes(valid_meshes, base_frame=base_frame)
+        if bp_hits:
+            lines = []
+            for m_long, mm_list in bp_hits:
+                jnames = ", ".join(mm["joint"].split("|")[-1] for mm in mm_list[:5])
+                if len(mm_list) > 5:
+                    jnames += " ..."
+                lines.append(u"- {0}: {1}".format(m_long.split("|")[-1], jnames))
+            ans_bp = QMessageBox.warning(
+                self,
+                "SIWeightEditor Improve",
+                lang.Lang(
+                    en=(
+                        "Bind pose does not match base frame {0}F on:\n{1}\n\n"
+                        "Restoring to {0}F may cause pose drift.\nContinue anyway?"
+                    ),
+                    ja=(
+                        u"以下のメッシュでバインドポーズが基準フレーム（{0}F）のボーン姿勢と一致しません：\n{1}\n\n"
+                        u"このまま続行すると復元時に形状ズレが発生する恐れがあります。\n"
+                        u"続行しますか？（推奨：いいえ / 中止）"
+                    ),
+                ).output().format(model_edit_core._format_frame_value(base_frame), "\n".join(lines)),
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if ans_bp != QMessageBox.Yes:
+                self._set_status(
+                    lang.Lang(
+                        en="Pose edit start aborted (bind pose mismatch).",
+                        ja=u"バインドポーズ不一致のため開始を中止しました。",
+                    ).output()
+                )
+                return
+            on_bind_pose_mismatch = "continue"
+
         use_mem_requested = bool(self.pose_memory_only_chk.isEnabled() and self.pose_memory_only_chk.isChecked())
+        use_mem_map = {
+            mesh_long: bool(use_mem_requested and pose_storage.find_pose_disk_json_for_mesh(mesh_long))
+            for mesh_long in valid_meshes
+        }
 
         total_count = max(1, len(valid_meshes))
         dlg = progress_dialog.ModelEditProgressDialog(
@@ -858,95 +973,51 @@ class PoseEditTabMixin(object):
         sym_warnings = []
         sym_enabled, sym_space, sym_axis = self._get_pose_symmetry_ui_settings()
 
-        cmds.undoInfo(openChunk=True, chunkName="SIWE_StartPoseModelEdit")
+        def _start_prog_cb(ratio, msg, cur_item=0):
+            dlg.update_progress(
+                float(ratio),
+                message=lang.Lang(
+                    en="Recording & baking pose: {0}",
+                    ja=u"ポーズ記録＆固定中: {0}",
+                ).output().format(msg),
+                current_item=max(1, int(cur_item)) if cur_item else 1,
+                total_items=total_count,
+            )
+
         try:
-            cmds.selectMode(object=True)
             with self._suspend_maya_ui_during_batch():
-                for idx, mesh_long in enumerate(valid_meshes):
-                    short_name = mesh_long.split("|")[-1]
-                    dlg.update_progress(
-                        float(idx) / float(total_count),
-                        message=lang.Lang(
-                            en="Recording & baking pose: {0}",
-                            ja=u"ポーズ記録＆固定中: {0}",
-                        ).output().format(short_name),
-                        current_item=idx + 1,
-                        total_items=total_count,
-                        force=True,
+                cmds.undoInfo(openChunk=True, chunkName="SIWE_StartPoseModelEdit")
+                try:
+                    cmds.selectMode(object=True)
+                    batch_res = pose_core.start_pose_edit_for_meshes(
+                        valid_meshes,
+                        base_frame=base_frame,
+                        use_memory_only_map=use_mem_map,
+                        on_other_deformers=on_other_deformers,
+                        on_bind_pose_mismatch=on_bind_pose_mismatch,
+                        progress_callback=_start_prog_cb,
                     )
-                    # 個別メッシュの RAM 2 層ガード（ディスク JSON 未保存なら強制ディスク保存）
-                    use_mem = bool(use_mem_requested and pose_storage.find_pose_disk_json_for_mesh(mesh_long))
-                    try:
-                        res = pose_core.start_pose_edit_for_mesh(
-                            mesh_long,
-                            base_frame=base_frame,
-                            use_memory_only=use_mem,
-                            on_other_deformers=on_other_deformers,
-                            on_bind_pose_mismatch=on_bind_pose_mismatch,
-                        )
-                    except RuntimeError as exc:
-                        if "Bind pose does not match" in str(exc) and on_bind_pose_mismatch == "abort":
-                            ans_bp = QMessageBox.warning(
-                                self,
-                                "SIWeightEditor Improve",
-                                lang.Lang(
-                                    en=(
-                                        "Bind pose does not match base frame {0}F on {1}:\n{2}\n\n"
-                                        "Restoring to {0}F may cause pose drift.\nContinue anyway?"
-                                    ),
-                                    ja=(
-                                        u"{1} のバインドポーズが基準フレーム（{0}F）のボーン姿勢と一致しません：\n{2}\n\n"
-                                        u"このまま続行すると復元時に形状ズレが発生する恐れがあります。\n"
-                                        u"続行しますか？（推奨：いいえ / 中止）"
-                                    ),
-                                ).output().format(model_edit_core._format_frame_value(base_frame), short_name, exc),
-                                QMessageBox.Yes | QMessageBox.No,
-                                QMessageBox.No,
-                            )
-                            if ans_bp == QMessageBox.Yes:
-                                on_bind_pose_mismatch = "continue"
-                                res = pose_core.start_pose_edit_for_mesh(
-                                    mesh_long,
-                                    base_frame=base_frame,
-                                    use_memory_only=use_mem,
-                                    on_other_deformers=on_other_deformers,
-                                    on_bind_pose_mismatch="continue",
-                                )
-                            else:
-                                errors.append("{0}: aborted (bind pose mismatch)".format(short_name))
-                                continue
-                        else:
-                            errors.append("{0}: {1}".format(short_name, exc))
-                            continue
-                    except Exception as exc:
-                        errors.append("{0}: {1}".format(short_name, exc))
-                        continue
-
-                    started.append(res)
-                    if not use_mem:
-                        model_edit_core.clear_weights_modified()
-
-                    # シンメトリ ON 指定時はポーズ対称性を事前チェック
-                    if sym_enabled:
-                        is_sym, max_asym = pose_core.check_pose_symmetry(
-                            res["payload"]["pose_points"],
-                            axis=sym_axis,
-                            bbox_diag=res["payload"].get("bbox_diag"),
-                        )
-                        if not is_sym:
-                            sym_warnings.append(
-                                "{0} (asymmetry={1:.4f})".format(short_name, max_asym)
-                            )
-                    dlg.update_progress(
-                        float(idx + 1) / float(total_count),
-                        message=short_name,
-                        current_item=idx + 1,
-                        total_items=total_count,
-                        force=True,
-                    )
+                    started = list(batch_res.get("started") or [])
+                    errors = list(batch_res.get("errors") or [])
+                finally:
+                    cmds.undoInfo(closeChunk=True)
         finally:
-            cmds.undoInfo(closeChunk=True)
             dlg.finish_and_close()
+
+        for res in started:
+            mesh_l = res["payload"]["mesh_long"]
+            if not use_mem_map.get(mesh_l, False):
+                model_edit_core.clear_weights_modified()
+            if sym_enabled:
+                is_sym, max_asym = pose_core.check_pose_symmetry(
+                    res["payload"]["pose_points"],
+                    axis=sym_axis,
+                    bbox_diag=res["payload"].get("bbox_diag"),
+                )
+                if not is_sym:
+                    sym_warnings.append(
+                        "{0} (asymmetry={1:.4f})".format(mesh_l.split("|")[-1], max_asym)
+                    )
 
         # シンメトリ設定の適用（非対称ポーズ検出時は自動 OFF）
         if started:
@@ -1014,8 +1085,9 @@ class PoseEditTabMixin(object):
 
     def finish_selected_pose_edits(self):
         """ステップ 2（選択のみ）：テーブル選択レコードまたはビューポート選択メッシュのみ Aポーズへ逆算復元する。"""
-        self.reload_pose_record_list()
+        self.reload_pose_record_list(preserve_selection=True)
         selected_recs = self._get_selected_pose_records()
+        skipped_notes = []
         if not selected_recs:
             # テーブル未選択時はビューポート選択メッシュから該当レコードを特定する
             vp_meshes = set(self._get_selected_polygon_transforms())
@@ -1023,16 +1095,30 @@ class PoseEditTabMixin(object):
                 sync_info = rec.get("sync") or {}
                 if sync_info.get("effective_status") == "editing" and sync_info.get("target_mesh") in vp_meshes:
                     selected_recs.append(rec)
+        else:
+            # 既に復元済等のレコードが混じっていれば除外して理由を記録する
+            filtered = []
+            for rec in selected_recs:
+                eff = (rec.get("sync") or {}).get("effective_status", rec.get("status", ""))
+                if eff == "editing":
+                    filtered.append(rec)
+                else:
+                    skipped_notes.append(
+                        "{0}: skipped (status={1})".format(rec.get("mesh_short", "mesh"), eff)
+                    )
+            selected_recs = filtered
+
         if not selected_recs:
             self._set_status(
                 lang.Lang(
-                    en="Select target pose record(s) in the list or mesh(es) in the viewport.",
-                    ja=u"一覧のレコード、またはビューポートの対象メッシュを選択してください。",
+                    en="Select editing pose record(s) in the list or mesh(es) in the viewport.",
+                    ja=u"一覧のポーズ修正中レコード、またはビューポートの対象メッシュを選択してください。",
                 ).output(),
                 error=True,
+                detail="\n".join(skipped_notes) if skipped_notes else None,
             )
             return
-        self._run_finish_pose_records(selected_recs)
+        self._run_finish_pose_records(selected_recs, initial_notes=skipped_notes)
 
     def _sync_main_editor_after_pose_op(self):
         """メインの SIWeightEditor ウィンドウが開いていれば最新スキンクラスタへ同期更新する。"""
@@ -1043,13 +1129,60 @@ class PoseEditTabMixin(object):
             except Exception:
                 pass
 
-    def _run_finish_pose_records(self, target_records):
-        """指定されたポーズ修正レコード群に対して Aポーズ逆算復元＆再バインドを一括実行する。"""
+    def _run_finish_pose_records(self, target_records, initial_notes=None):
+        """指定されたポーズ修正レコード群に対して 2 パス逆算復元・再バインド・任意モデル修正連携を実行する。"""
         smooth_iters = int(self.pose_smooth_spin.value())
         clean_bp = bool(self.pose_clean_bind_pose_chk.isChecked())
         return_to_base = bool(self.pose_return_base_frame_chk.isChecked())
+        auto_start_model_edit = bool(
+            hasattr(self, "pose_auto_start_model_edit_chk")
+            and self.pose_auto_start_model_edit_chk.isChecked()
+        )
 
-        total_count = max(1, len(target_records))
+        # 対象レコードの事前検証とロード
+        prepared_entries = []
+        notes = list(initial_notes or [])
+        errors = []
+        for rec in target_records:
+            mesh_short = rec.get("mesh_short", "mesh")
+            rec_path = rec.get("path", "")
+            sync_info = rec.get("sync") or {}
+            target_mesh = sync_info.get("target_mesh")
+            eff = sync_info.get("effective_status")
+
+            if eff == "duplicate_id":
+                errors.append(
+                    "{0}: duplicate record ID detected ({1})".format(
+                        mesh_short, ", ".join(sync_info.get("candidates") or [])
+                    )
+                )
+                continue
+            if eff == "undo_start_detected":
+                errors.append("{0}: start was undone (mesh still has skinCluster)".format(mesh_short))
+                continue
+            if eff != "editing":
+                notes.append("{0}: skipped (status={1})".format(mesh_short, eff))
+                continue
+            if not target_mesh or not cmds.objExists(target_mesh):
+                errors.append("{0}: target mesh not found".format(mesh_short))
+                continue
+            try:
+                payload = pose_storage.load_pose_payload(rec_path)
+            except Exception as exc:
+                errors.append("{0}: failed to load record ({1})".format(mesh_short, exc))
+                continue
+            prepared_entries.append((rec, payload, target_mesh, mesh_short, rec_path))
+
+        if not prepared_entries:
+            self.reload_pose_record_list()
+            self._set_status(
+                lang.Lang(en="No eligible editing pose records to restore.", ja=u"復元可能なポーズ修正中レコードがありません。").output(),
+                error=True,
+                detail="\n".join(notes + errors) if (notes or errors) else None,
+            )
+            return
+
+        total_count = max(1, len(prepared_entries))
         dlg = progress_dialog.ModelEditProgressDialog(
             title=lang.Lang(en="Restoring Pose Edits to A-Pose...", ja=u"Aポーズへ逆算復元＆再バインド中...").output(),
             total_items=total_count,
@@ -1062,162 +1195,256 @@ class PoseEditTabMixin(object):
         cleanup_backup_ids = []
         pose_frames = []
         base_frames = []
-        notes = []
-        errors = []
+        pose_frame_by_time = []
+        dq_pending = []
 
+        # 複数メッシュでも 2 件目以降のワールド座標がズレないよう、ポーズ逆算パスと 0F 適用パスを分離する
         try:
             with self._suspend_maya_ui_during_batch():
-                cmds.undoInfo(openChunk=True, chunkName="SIWE_FinishPoseModelEdit")
-                try:
-                    cmds.selectMode(object=True)
-                    for idx, rec in enumerate(target_records):
-                        mesh_short = rec.get("mesh_short", "mesh")
-                        rec_path = rec.get("path", "")
-                        sync_info = rec.get("sync") or {}
-                        target_mesh = sync_info.get("target_mesh")
-                        eff = sync_info.get("effective_status")
+                with pose_core._suspend_auto_keyframe():
+                    cmds.undoInfo(openChunk=True, chunkName="SIWE_FinishPoseModelEdit")
+                    try:
+                        cmds.selectMode(object=True)
 
-                        if eff == "duplicate_id":
-                            errors.append(
-                                "{0}: duplicate record ID detected ({1})".format(
-                                    mesh_short, ", ".join(sync_info.get("candidates") or [])
+                        # 逆算パス：同一 pose_frame ごとにまとめて計算する
+                        entries_by_pose_frame = {}
+                        for entry in prepared_entries:
+                            pf_val = float(entry[1].get("pose_frame", 0.0))
+                            pf_key = round(pf_val, 4)
+                            entries_by_pose_frame.setdefault(pf_key, (pf_val, []))[1].append(entry)
+
+                        plans = []
+                        prep_idx = 0
+                        for _pf_key, (pf_val, group_entries) in entries_by_pose_frame.items():
+                            if abs(float(cmds.currentTime(query=True)) - pf_val) > 1e-6:
+                                cmds.currentTime(pf_val, edit=True)
+                            for rec, payload, target_mesh, mesh_short, rec_path in group_entries:
+                                def _prep_cb(sub_ratio, stage_key, _idx=prep_idx, _name=mesh_short):
+                                    dlg.update_progress(
+                                        (0.55 * (float(_idx) + float(sub_ratio))) / float(total_count),
+                                        message=u"{0} [{1}]".format(_name, stage_key),
+                                        current_item=_idx + 1,
+                                        total_items=total_count,
+                                    )
+                                try:
+                                    plan = pose_core.prepare_pose_inverse_restore(
+                                        target_mesh, payload, progress_callback=_prep_cb
+                                    )
+                                    plans.append((rec, payload, target_mesh, mesh_short, rec_path, plan))
+                                except Exception as exc:
+                                    errors.append("{0}: {1}".format(mesh_short, exc))
+                                prep_idx += 1
+
+                        # 適用パス：base_frame ごとに 1 回だけ移動して頂点更新・再バインド・ウェイト復元する
+                        plans_by_base_frame = {}
+                        for item in plans:
+                            bf_val = float(item[5]["base_frame"])
+                            bf_key = round(bf_val, 4)
+                            plans_by_base_frame.setdefault(bf_key, (bf_val, []))[1].append(item)
+
+                        commit_idx = 0
+                        for _bf_key, (bf_val, group_plans) in plans_by_base_frame.items():
+                            if abs(float(cmds.currentTime(query=True)) - bf_val) > 1e-6:
+                                cmds.currentTime(bf_val, edit=True)
+                            for rec, payload, target_mesh, mesh_short, rec_path, plan in group_plans:
+                                def _commit_cb(sub_ratio, stage_key, _idx=commit_idx, _name=mesh_short):
+                                    dlg.update_progress(
+                                        0.55 + (0.45 * (float(_idx) + float(sub_ratio))) / float(total_count),
+                                        message=u"{0} [{1}]".format(_name, stage_key),
+                                        current_item=_idx + 1,
+                                        total_items=total_count,
+                                    )
+                                try:
+                                    res = pose_core.commit_pose_inverse_restore(
+                                        plan,
+                                        smooth_iters=smooth_iters,
+                                        clean_orphaned_bind_pose=clean_bp,
+                                        progress_callback=_commit_cb,
+                                        cleanup_backup=False,
+                                        switch_frame=False,
+                                        evaluate_dq_residual=False,
+                                    )
+                                except Exception as exc:
+                                    errors.append("{0}: {1}".format(mesh_short, exc))
+                                    commit_idx += 1
+                                    continue
+
+                                payload["status"] = "restored"
+                                payload["mesh_long"] = target_mesh
+                                payload["mesh_short"] = target_mesh.split("|")[-1]
+                                rec_id = payload.get("record_id")
+                                try:
+                                    pose_storage.save_pose_payload(rec_path, payload)
+                                except Exception as exc:
+                                    errors.append("{0}: failed to update record status ({1})".format(mesh_short, exc))
+                                try:
+                                    pose_storage.sync_same_mesh_records_restored(target_mesh, current_record_id=rec_id)
+                                except Exception:
+                                    pass
+                                if rec_id:
+                                    cleanup_backup_ids.append(rec_id)
+
+                                if (not plan["is_pattern_a"]) and plan["skinning_method"] in (1, 2):
+                                    dq_pending.append((len(notes), target_mesh, plan))
+
+                                restored_results.append((mesh_short, res))
+                                restored_meshes.append(target_mesh)
+                                pf_saved = float(payload.get("pose_frame", 0.0))
+                                pose_frames.append(pf_saved)
+                                pose_frame_by_time.append((str(payload.get("saved_at", "")), pf_saved))
+                                base_frames.append(bf_val)
+
+                                summary_bits = [
+                                    "{0}: {1} (moved={2}/{3})".format(
+                                        mesh_short, res["method"], res["moved_count"], res["new_vtx_count"]
+                                    )
+                                ]
+                                if res.get("tikhonov_count", 0) > 0:
+                                    summary_bits.append("tikhonov={0}".format(res["tikhonov_count"]))
+                                if res.get("clamped_count", 0) > 0:
+                                    summary_bits.append("clamped={0}".format(res["clamped_count"]))
+                                if res.get("thin_fallback_count", 0) > 0:
+                                    summary_bits.append("thin_fallback={0}".format(res["thin_fallback_count"]))
+                                if res.get("drifted_base_joints"):
+                                    summary_bits.append(
+                                        "0F_bone_drift={0}".format(len(res["drifted_base_joints"]))
+                                    )
+                                notes.append(" | ".join(summary_bits))
+                                dlg.update_progress(
+                                    0.55 + (0.45 * float(commit_idx + 1) / float(total_count)),
+                                    message=mesh_short,
+                                    current_item=commit_idx + 1,
+                                    total_items=total_count,
+                                    force=True,
                                 )
-                            )
-                            continue
-                        if eff == "undo_start_detected":
-                            errors.append("{0}: start was undone (mesh still has skinCluster)".format(mesh_short))
-                            continue
-                        if not target_mesh or not cmds.objExists(target_mesh):
-                            errors.append("{0}: target mesh not found".format(mesh_short))
-                            continue
+                                commit_idx += 1
 
-                        try:
-                            payload = pose_storage.load_pose_payload(rec_path)
-                        except Exception as exc:
-                            errors.append("{0}: failed to load record ({1})".format(mesh_short, exc))
-                            continue
-
-                        def _sub_cb(sub_ratio, stage_key, _idx=idx, _name=mesh_short):
-                            dlg.update_progress(
-                                (float(_idx) + float(sub_ratio)) / float(total_count),
-                                message=u"{0} [{1}]".format(_name, stage_key),
-                                current_item=_idx + 1,
-                                total_items=total_count,
-                            )
-
-                        try:
-                            # Outliner ロック中の DAG 削除衝突を防ぐため、バックアップ削除はロック解除後にまとめて実行する
-                            res = pose_core.finish_pose_edit_and_restore(
-                                target_mesh,
-                                payload,
-                                smooth_iters=smooth_iters,
-                                clean_orphaned_bind_pose=clean_bp,
-                                progress_callback=_sub_cb,
-                                cleanup_backup=False,
-                            )
-                        except Exception as exc:
-                            errors.append("{0}: {1}".format(mesh_short, exc))
-                            continue
-
-                        # レコード状態を復元済へ更新する
-                        payload["status"] = "restored"
-                        payload["mesh_long"] = target_mesh
-                        payload["mesh_short"] = target_mesh.split("|")[-1]
-                        try:
-                            pose_storage.save_pose_payload(rec_path, payload)
-                        except Exception:
-                            pass
-
-                        rec_id = payload.get("record_id")
-                        if rec_id:
-                            cleanup_backup_ids.append(rec_id)
-                        restored_results.append((mesh_short, res))
-                        restored_meshes.append(target_mesh)
-                        pose_frames.append(float(payload.get("pose_frame", 0.0)))
-                        base_frames.append(float(payload.get("base_frame", 0.0)))
-
-                        summary_bits = [
-                            "{0}: {1} (moved={2}/{3})".format(
-                                mesh_short, res["method"], res["moved_count"], res["new_vtx_count"]
-                            )
-                        ]
-                        if res.get("tikhonov_count", 0) > 0:
-                            summary_bits.append("tikhonov={0}".format(res["tikhonov_count"]))
-                        if res.get("clamped_count", 0) > 0:
-                            summary_bits.append("clamped={0}".format(res["clamped_count"]))
-                        if res.get("thin_fallback_count", 0) > 0:
-                            summary_bits.append("thin_fallback={0}".format(res["thin_fallback_count"]))
-                        if res.get("drifted_base_joints"):
-                            summary_bits.append(
-                                "0F_bone_drift={0}".format(len(res["drifted_base_joints"]))
-                            )
-                        dq_res = res.get("dq_residual_info")
-                        if dq_res is not None:
-                            summary_bits.append(
-                                "DQ_approx(max_err={0:.5f}, over_tol={1})".format(
+                        # DQ / Weight Blended のパターン B 残差は全メッシュ適用完了後に計測する
+                        for note_idx, target_mesh, plan in dq_pending:
+                            try:
+                                dq_res = pose_core._evaluate_dq_pattern_b_residual(
+                                    target_mesh,
+                                    plan["edited_pose_points"],
+                                    plan["pose_frame"],
+                                    plan["base_frame"],
+                                    plan["bbox_diag"],
+                                )
+                                notes[note_idx] += " | DQ_approx(max_err={0:.5f}, over_tol={1})".format(
                                     dq_res["max_residual"], dq_res["exceeded_count"]
                                 )
-                            )
-                        notes.append(" | ".join(summary_bits))
-                        dlg.update_progress(
-                            float(idx + 1) / float(total_count),
-                            message=mesh_short,
-                            current_item=idx + 1,
-                            total_items=total_count,
-                            force=True,
-                        )
-                finally:
-                    cmds.undoInfo(closeChunk=True)
+                            except Exception:
+                                pass
+                    finally:
+                        cmds.undoInfo(closeChunk=True)
         finally:
             dlg.finish_and_close()
 
-        # Outliner ロック解除後に非表示バックアップグループを安全に削除する
-        if cleanup_backup_ids:
-            cmds.undoInfo(openChunk=True, chunkName="SIWE_CleanupPoseBackup")
-            try:
-                for rec_id in cleanup_backup_ids:
-                    pose_storage.remove_backup_mesh_for_record(rec_id)
-            finally:
-                cmds.undoInfo(closeChunk=True)
+        # バッチ解除後にバックアップ削除・状態同期・フレーム移動・任意モデル修正連携を行う
+        handoff_started = False
+        try:
+            if cleanup_backup_ids:
+                cmds.undoInfo(openChunk=True, chunkName="SIWE_CleanupPoseBackup")
+                try:
+                    for rec_id in cleanup_backup_ids:
+                        pose_storage.remove_backup_mesh_for_record(rec_id)
+                finally:
+                    cmds.undoInfo(closeChunk=True)
 
-        # 完了後のタイムラインフレーム決定（仕様：混在ポーズフレーム時は安全に基準フレームへ留まる）
-        if restored_results:
-            target_base = base_frames[0] if base_frames else float(self.pose_base_frame_spin.value())
-            if return_to_base:
-                cmds.currentTime(target_base, edit=True)
-            else:
+            if restored_results:
+                # トポロジ変更やスムース適用で実際にウェイトが変わった場合のみ変更フラグを立てる
+                if any((not r.get("is_pattern_a", True)) for _n, r in restored_results) or smooth_iters > 0:
+                    model_edit_core.mark_weights_modified("pose_edit_weights_changed")
+                target_base = base_frames[0] if base_frames else float(self.pose_base_frame_spin.value())
+                valid_restored_meshes = [m for m in restored_meshes if cmds.objExists(m)]
                 unique_pose_frames = sorted(set(round(f, 4) for f in pose_frames))
-                if len(unique_pose_frames) == 1:
-                    cmds.currentTime(pose_frames[0], edit=True)
-                else:
-                    cmds.currentTime(target_base, edit=True)
-                    notes.append(
-                        lang.Lang(
-                            en="Multiple pose frames detected ({0}); stayed on base frame {1}F for safety.",
-                            ja=u"複数レコードでポーズフレームが混在していたため、安全のため基準フレーム {1}F に留まりました。",
-                        ).output().format(
-                            ", ".join(str(v) for v in unique_pose_frames),
-                            model_edit_core._format_frame_value(target_base),
+
+                if auto_start_model_edit and valid_restored_meshes:
+                    if len(unique_pose_frames) == 1:
+                        target_pose_frame = pose_frames[0]
+                    else:
+                        pose_frame_by_time.sort(key=lambda item: item[0])
+                        target_pose_frame = pose_frame_by_time[-1][1]
+                        notes.append(
+                            lang.Lang(
+                                en="Multiple pose frames detected ({0}); moved to latest start frame {1}F for Model / Bone Edit.",
+                                ja=u"複数レコードでポーズフレームが混在していたため、最新の開始フレーム {1}F へ移動してモデル / ボーン修正へ連携しました。",
+                            ).output().format(
+                                ", ".join(str(v) for v in unique_pose_frames),
+                                model_edit_core._format_frame_value(target_pose_frame),
+                            )
                         )
-                    )
+                    cmds.currentTime(target_pose_frame, edit=True)
+                    try:
+                        cmds.select(valid_restored_meshes, replace=True)
+                    except Exception:
+                        pass
+                    self._sync_main_editor_after_pose_op()
+                    self.reload_pose_record_list()
+                    if hasattr(self, "jump_to_tab_by_key"):
+                        self.jump_to_tab_by_key("model_bone")
+                    if hasattr(self, "start_modeling_selected"):
+                        try:
+                            self.start_modeling_selected()
+                            handoff_started = True
+                            notes.append(
+                                lang.Lang(
+                                    en="Auto-started 'Model / Bone Edit' from pose frame {0}F.",
+                                    ja=u"開始フレーム {0}F から「モデル / ボーン修正」の修正開始を自動実行しました。",
+                                ).output().format(model_edit_core._format_frame_value(target_pose_frame))
+                            )
+                        except Exception as exc:
+                            errors.append("auto_start_model_edit: {0}".format(exc))
+                else:
+                    if return_to_base:
+                        cmds.currentTime(target_base, edit=True)
+                    elif len(unique_pose_frames) == 1:
+                        cmds.currentTime(pose_frames[0], edit=True)
+                    else:
+                        cmds.currentTime(target_base, edit=True)
+                        notes.append(
+                            lang.Lang(
+                                en="Multiple pose frames detected ({0}); stayed on base frame {1}F for safety.",
+                                ja=u"複数レコードでポーズフレームが混在していたため、安全のため基準フレーム {1}F に留まりました。",
+                            ).output().format(
+                                ", ".join(str(v) for v in unique_pose_frames),
+                                model_edit_core._format_frame_value(target_base),
+                            )
+                        )
+                    try:
+                        if valid_restored_meshes:
+                            cmds.select(valid_restored_meshes, replace=True)
+                    except Exception:
+                        pass
+                    self._sync_main_editor_after_pose_op()
+        finally:
+            self.reload_pose_record_list()
+            if hasattr(self, "reload_record_list") and (not handoff_started):
+                try:
+                    self.reload_record_list()
+                except Exception:
+                    pass
 
-            try:
-                cmds.select([m for m in restored_meshes if cmds.objExists(m)], replace=True)
-            except Exception:
-                pass
-            self._sync_main_editor_after_pose_op()
-
-        self.reload_pose_record_list()
         detail_lines = list(notes) + list(errors)
         if restored_results:
-            self._set_status(
-                lang.Lang(
-                    en="Restored {0} mesh(es) to A-pose & rebound.",
-                    ja=u"{0} 件のメッシュを Aポーズへ逆算復元・再バインドしました。",
-                ).output().format(len(restored_results)),
-                error=bool(errors),
-                detail="\n".join(detail_lines) if detail_lines else None,
-            )
+            # 自動連携で start_modeling_selected() が成功した場合はそのステータスを上書きせず、エラー時のみ通知する
+            if not handoff_started:
+                self._set_status(
+                    lang.Lang(
+                        en="Restored {0} mesh(es) to A-pose & rebound.",
+                        ja=u"{0} 件のメッシュを Aポーズへ逆算復元・再バインドしました。",
+                    ).output().format(len(restored_results)),
+                    error=bool(errors),
+                    detail="\n".join(detail_lines) if detail_lines else None,
+                )
+            elif errors:
+                self._set_status(
+                    lang.Lang(
+                        en="Restored {0} mesh(es) and started Model / Bone Edit (with warnings).",
+                        ja=u"{0} 件を復元し「モデル / ボーン修正」を開始しました（警告あり）。",
+                    ).output().format(len(restored_results)),
+                    error=True,
+                    detail="\n".join(detail_lines),
+                )
         else:
             self._set_status(
                 lang.Lang(en="Failed to restore pose edits.", ja=u"ポーズ修正の復元に失敗しました。").output(),
@@ -1227,8 +1454,9 @@ class PoseEditTabMixin(object):
 
     def discard_pose_edit_selected(self):
         """選択中レコードのポーズ修正を破棄し、バックアップ複製から元の 0F 形状・スキンを復元する（Undo 不可）。"""
-        self.reload_pose_record_list()
+        self.reload_pose_record_list(preserve_selection=True)
         recs = self._get_selected_pose_records()
+        skipped_notes = []
         if not recs:
             # テーブル未選択時は修正中レコードが 1 件だけあれば対象候補にする
             editing = [
@@ -1237,13 +1465,26 @@ class PoseEditTabMixin(object):
             ]
             if len(editing) == 1:
                 recs = editing
+        else:
+            filtered = []
+            for rec in recs:
+                eff = (rec.get("sync") or {}).get("effective_status", rec.get("status", ""))
+                if eff == "editing":
+                    filtered.append(rec)
+                else:
+                    skipped_notes.append(
+                        "{0}: skipped (status={1})".format(rec.get("mesh_short", "mesh"), eff)
+                    )
+            recs = filtered
+
         if not recs:
             self._set_status(
                 lang.Lang(
-                    en="Select one or more pose records to discard.",
-                    ja=u"破棄して元へ戻すレコードを一覧から選択してください。",
+                    en="Select one or more editing pose records to discard.",
+                    ja=u"破棄して元へ戻すポーズ修正中レコードを一覧から選択してください。",
                 ).output(),
                 error=True,
+                detail="\n".join(skipped_notes) if skipped_notes else None,
             )
             return
 
@@ -1268,34 +1509,48 @@ class PoseEditTabMixin(object):
 
         restored_cnt = 0
         errors = []
-        cmds.undoInfo(openChunk=True, chunkName="SIWE_DiscardPoseModelEdit")
-        try:
-            cmds.selectMode(object=True)
-            for rec in recs:
-                mesh_short = rec.get("mesh_short", "mesh")
-                rec_path = rec.get("path", "")
-                sync_info = rec.get("sync") or {}
-                target_mesh = sync_info.get("target_mesh")
-                if not target_mesh or not cmds.objExists(target_mesh):
-                    errors.append("{0}: target mesh not found".format(mesh_short))
-                    continue
+        with self._suspend_maya_ui_during_batch():
+            with pose_core._suspend_auto_keyframe():
+                cmds.undoInfo(openChunk=True, chunkName="SIWE_DiscardPoseModelEdit")
                 try:
-                    payload = pose_storage.load_pose_payload(rec_path)
-                    res = pose_core.discard_pose_edit_and_restore(target_mesh, payload)
-                    payload["status"] = "restored"
-                    payload["mesh_long"] = res["mesh_long"]
-                    payload["mesh_short"] = res["mesh_long"].split("|")[-1]
-                    pose_storage.save_pose_payload(rec_path, payload)
-                    restored_cnt += 1
-                except Exception as exc:
-                    errors.append("{0}: {1}".format(mesh_short, exc))
-        finally:
-            cmds.undoInfo(closeChunk=True)
+                    cmds.selectMode(object=True)
+                    for rec in recs:
+                        mesh_short = rec.get("mesh_short", "mesh")
+                        rec_path = rec.get("path", "")
+                        sync_info = rec.get("sync") or {}
+                        target_mesh = sync_info.get("target_mesh")
+                        if not target_mesh or not cmds.objExists(target_mesh):
+                            errors.append("{0}: target mesh not found".format(mesh_short))
+                            continue
+                        try:
+                            payload = pose_storage.load_pose_payload(rec_path)
+                            res = pose_core.discard_pose_edit_and_restore(target_mesh, payload)
+                            payload["status"] = "restored"
+                            payload["mesh_long"] = res["mesh_long"]
+                            payload["mesh_short"] = res["mesh_long"].split("|")[-1]
+                            pose_storage.save_pose_payload(rec_path, payload)
+                            try:
+                                pose_storage.sync_same_mesh_records_restored(
+                                    res["mesh_long"], current_record_id=payload.get("record_id")
+                                )
+                            except Exception:
+                                pass
+                            restored_cnt += 1
+                        except Exception as exc:
+                            errors.append("{0}: {1}".format(mesh_short, exc))
+                finally:
+                    cmds.undoInfo(closeChunk=True)
 
         if restored_cnt > 0:
             self._sync_main_editor_after_pose_op()
 
         self.reload_pose_record_list()
+        if hasattr(self, "reload_record_list"):
+            try:
+                self.reload_record_list()
+            except Exception:
+                pass
+        detail_lines = list(skipped_notes) + list(errors)
         if restored_cnt > 0:
             self._set_status(
                 lang.Lang(
@@ -1303,11 +1558,11 @@ class PoseEditTabMixin(object):
                     ja=u"{0} 件のメッシュの修正を破棄し、元の Aポーズへ復元しました。",
                 ).output().format(restored_cnt),
                 error=bool(errors),
-                detail="\n".join(errors) if errors else None,
+                detail="\n".join(detail_lines) if detail_lines else None,
             )
         else:
             self._set_status(
                 lang.Lang(en="Failed to discard pose edits.", ja=u"修正の破棄・復元に失敗しました。").output(),
                 error=True,
-                detail="\n".join(errors) if errors else None,
+                detail="\n".join(detail_lines) if detail_lines else None,
             )

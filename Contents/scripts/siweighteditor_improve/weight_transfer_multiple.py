@@ -15,6 +15,7 @@ from . import qt
 from . import common
 from . import weight
 from . import lang
+from .editor import state as editor_state
 
 import maya.OpenMaya as om
 import maya.OpenMayaAnim as oma
@@ -166,8 +167,8 @@ class WeightTransferMultiple(qt.SubWindow):
         if reselection_flag:
             # アンドゥ、リドゥのためにエディタ側のスキン情報を更新しておく
             cmds.select(self.transfer_comp, r=True)
-            if siweighteditor.WINDOW is not None:
-                siweighteditor.WINDOW.get_set_skin_weight()
+            if editor_state.WINDOW is not None:
+                editor_state.WINDOW.get_set_skin_weight()
                 
     # インフルエンス合わせのために転送側の全てのインフルエンスを格納しておく
     all_influences = []
@@ -310,11 +311,13 @@ class WeightTransferMultiple(qt.SubWindow):
         cmds.delete(temp_nodes)
         
     def om_bake_skin_weight(self, realbake=True, ignoreundo=False):
-        #焼きこみデータを本体のグローバルに展開
-        siweighteditor.set_current_data(self.bake_node_id_dict, self.bake_node_weight_dict, 
-                                                    self.bake_node_inf_dict, self.node_skinFn_dict, 
-                                                    self.undo_node_weight_dict, self.redo_node_weight_dict,
-                                                    self.org_node_weight_dict)#最後はアンドゥようにオリジナル渡す
+        # 焼き込みデータを共有状態スロットへ展開する
+        editor_state.set_current_data(
+            self.bake_node_id_dict, self.bake_node_weight_dict,
+            self.bake_node_inf_dict, self.node_skinFn_dict,
+            self.undo_node_weight_dict, self.redo_node_weight_dict,
+            self.org_node_weight_dict,
+        )
         # 焼き込みコマンド実行
         cmds.bakeSkinWeightImprove(rb=realbake, iu=ignoreundo)
         

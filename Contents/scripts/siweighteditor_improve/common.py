@@ -2,13 +2,19 @@
 import functools
 import datetime as dt
 import maya.cmds as cmds
-from decimal import Decimal, ROUND_HALF_UP
+
+from .helpers.math_vector import round_half_up
+from .helpers.component import conv_comp
+from .helpers.dag import search_polygon_mesh as _search_polygon_mesh
     
+DEBUG_TIMER = False
+
+
 def timer(func):
-    """
-    デバッグ用デコレータ
-    実効時間を表示するデコレータ
-    """
+    """処理時間計測用のデバッグデコレータ（通常時は素通しする）。"""
+    if not DEBUG_TIMER:
+        return func
+
     @functools.wraps(func)
     def wrapper(*args, **kwargs):
         start = dt.datetime.today()
@@ -21,20 +27,11 @@ def timer(func):
         print('-------------------------------------------------------------')
         return result
     return wrapper
-    
-def timer(func):
-    """
-    何もしないデコレータ
-    """
-    @functools.wraps(func)
-    def wrapper(*args, **kwargs):
-        return func(*args, **kwargs)
-    return wrapper
 
 class LapCounter():
-    lap_times = 0
-    lap_list = []
     def __init__(self):
+        self.lap_times = 0
+        self.lap_list = []
         self.start = dt.datetime.today()
     def count(self):
         self.end = dt.datetime.today()
@@ -47,68 +44,15 @@ class LapCounter():
         for lap_time in self.lap_list:
             print(lap_time)
         
-#指定タイプへのコンポーネント変換をまとめて
-def conv_comp(obj, mode=''):
-    if mode == 'edge':
-        comp = cmds.polyListComponentConversion(obj, te=True)
-        comp = cmds.filterExpand(comp, sm=32)
-    if mode == 'face':
-        comp = cmds.polyListComponentConversion(obj, tf=True)
-        comp = cmds.filterExpand(comp, sm=34)
-    if mode == 'vtx':
-        comp = cmds.polyListComponentConversion(obj, tv=True)
-        comp = cmds.filterExpand(comp, sm=31)
-    if mode == 'uv':
-        comp = cmds.polyListComponentConversion(obj, tuv=True)
-        comp = cmds.filterExpand(comp, sm=35)
-    if mode == 'vf':
-        comp = cmds.polyListComponentConversion(obj, tvf=True)
-        comp = cmds.filterExpand(comp, sm=70)
-    return comp
-    
-    
 def search_polygon_mesh(object, serchChildeNode=False, fullPath=False, mesh=True, nurbs=False):
-    '''
-    選択したものの中からポリゴンメッシュを返す関数
-    serchChildeNode→子供のノードを探索するかどうか
-    '''
-    # リストタイプじゃなかったらリストに変換する
-    if not isinstance(object, list):
-        temp = object
-        object = []
-        object.append(temp)
-    polygonMesh = []
-    # 子供のノードを加えるフラグが有効な場合は追加
-    if serchChildeNode is True:
-        parentNodes = object
-        for node in parentNodes:
-            nodes = None
-            try:
-                nodes = cmds.listRelatives(node, ad=True, c=True, typ='transform', fullPath=fullPath, s=False)
-            except Exception:
-                pass
-            if nodes is not None:
-                object = object + nodes
-    # メッシュノードを探して見つかったらリストに追加して返す
-    for node in object:
-        if mesh:
-            try:
-                meshnode = cmds.listRelatives(node, s=True, pa=True, type='mesh', fullPath=True)
-                if meshnode:
-                    polygonMesh.append(node)
-            except:
-                pass
-        if nurbs:
-            try:
-                nurbsnode = cmds.listRelatives(node, s=True, pa=True, type='nurbsSurface', fullPath=True)
-                if nurbsnode:
-                    polygonMesh.append(node)
-            except:
-                pass
-    if len(polygonMesh) != 0:
-        return polygonMesh
-    else:
-        return []
+    """選択対象からポリゴンメッシュ／NURBS を探索する互換ラッパー。"""
+    return _search_polygon_mesh(
+        object,
+        search_children=serchChildeNode,
+        full_path=fullPath,
+        mesh=mesh,
+        nurbs=nurbs,
+    )
         
 class TemporaryReparent():
     '''
@@ -119,9 +63,10 @@ class TemporaryReparent():
     objects→カット、リペアレントする対象親ノード
     dummyParent→リペアレントする場合は作成したダミーペアレントのノードを渡す。
     '''
-    node_list = ['transform', 'joint', 'KTG_ModelRoot', 'KTG_SSCTransform']
+    DEFAULT_NODE_TYPES = ('transform', 'joint', 'KTG_ModelRoot', 'KTG_SSCTransform')
 
     def main(self, objects=None, dummyParent=None, srtDummyParent=None, mode='cut', preSelection=None):
+        self.node_list = list(self.DEFAULT_NODE_TYPES)
         self.objects = objects
         self.dummyParent = dummyParent
         self.srtDummyParent = srtDummyParent
@@ -174,17 +119,3 @@ class TemporaryReparent():
         for child in dummyChildren:
             if cmds.nodeType(child) in self.node_list:
                 cmds.parent(child, self.node)
-
-
-def round_half_up(number, ndigits=0):
-    '''(function)
-    round(number: SupportsRound) -> int
-    round(number: SupportsRound, ndigits: None) -> int
-
-    round(number: SupportsRound[_T@round], ndigits: SupportsIndex) -> _T@round
-    Round a number to a given precision in decimal digits.
-
-    2系のroundを再現し、挙動の差をなくすためのオーバーライド用のround関数
-    '''
-
-    return float(Decimal(str(number)).quantize(Decimal("0.1")**ndigits, rounding=ROUND_HALF_UP))

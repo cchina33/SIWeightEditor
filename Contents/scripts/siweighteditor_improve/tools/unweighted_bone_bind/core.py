@@ -37,38 +37,19 @@ def _natural_sort_key(text):
     return key
 
 
-def _vec_sub(a, b):
-    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
-
-
-def _vec_add(a, b):
-    return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
-
-
-def _vec_scale(v, s):
-    return (v[0] * s, v[1] * s, v[2] * s)
-
-
-def _vec_dot(a, b):
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-
-
-def _vec_len(v):
-    return math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+from ...helpers.math_vector import (
+    vec_add as _vec_add,
+    vec_sub as _vec_sub,
+    vec_scale as _vec_scale,
+    vec_dot as _vec_dot,
+    vec_len as _vec_len,
+    smoothstep as _smoothstep,
+)
+from ...helpers.math_vector import vec_norm as _base_vec_norm
 
 
 def _vec_norm(v, fallback=(0.0, -1.0, 0.0)):
-    length = _vec_len(v)
-    if length <= 1e-9:
-        return fallback
-    inv = 1.0 / length
-    return (v[0] * inv, v[1] * inv, v[2] * inv)
-
-
-def _smoothstep(t):
-    """0.0 ～ 1.0 の入力に対して滑らかな S 字補間値を返す。"""
-    u = max(0.0, min(1.0, float(t)))
-    return u * u * (3.0 - 2.0 * u)
+    return _base_vec_norm(v, fallback=fallback)
 
 
 def _closest_point_on_segment(pt, seg_a, seg_b):

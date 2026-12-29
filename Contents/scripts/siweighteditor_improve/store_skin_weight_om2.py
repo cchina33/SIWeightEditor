@@ -38,14 +38,16 @@ def _get_visible_mesh_shape_dag(dag_path):
 
 
 class StoreSkinWeight():
+    def __init__(self):
+        self.node_type_dict = {}
+        self.shape_transform_dict = {}
+
     def run_store(self):
         self.dag_skin_id_dict = {}
+        self.node_type_dict.clear()
+        self.shape_transform_dict.clear()
         self.om_all_mesh_vertex()
         self.om_get_skin_weight()
-
-    # ノード名・ノードタイプキャッシュ
-    node_type_dict = {}
-    shape_transform_dict = {}
 
     def _get_transform_path(self, dag_path):
         """メッシュシェイプまたはトランスフォームのフルパス名から親トランスフォーム名を返す。"""

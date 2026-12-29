@@ -258,6 +258,8 @@ class WeightEditorImproveWindow(
                     self.bone_vis = save_data.get('bone_vis', True)
                     self.bone_vis_lines = save_data.get('bone_vis_lines', True)
                     self.bone_vis_labels = save_data.get('bone_vis_labels', True)
+                    self.bone_vis_names = save_data.get('bone_vis_names', True)
+                    self.bone_vis_label_pos = save_data.get('bone_vis_label_pos', 'bone')
                     self.bone_vis_dashed_tiny = save_data.get('bone_vis_dashed_tiny', True)
                     self.bone_vis_mode = save_data.get('bone_vis_mode', 'avg')
                     self.slider_stat_mode = save_data.get('slider_stat_mode', 'avg')
@@ -265,6 +267,14 @@ class WeightEditorImproveWindow(
                     self.joint_hilite_mode = save_data.get('joint_hilite_mode', 'heatmap')
                     self.used_joints = save_data.get('used_joints', False)
                     self.used_joints_mode = save_data.get('used_joints_mode', 'exact')
+                    self.show_child_bones = bool(save_data.get('show_child_bones', False))
+                    self.child_bone_count = max(1, min(10, int(save_data.get('child_bone_count', 1))))
+                    self.leak_filter = False
+                    self.leak_check_branch = bool(save_data.get('leak_check_branch', True))
+                    self.leak_check_opposite = bool(save_data.get('leak_check_opposite', True))
+                    self.leak_check_tiny = bool(save_data.get('leak_check_tiny', True))
+                    self.leak_tiny_threshold = float(save_data.get('leak_tiny_threshold', 0.05))
+                    self.leak_ref_mode = bool(save_data.get('leak_ref_mode', False))
                     saved_ver = int(save_data.get('ui_defaults_version', 1))
                     if saved_ver < editor_state.UI_DEFAULTS_VERSION:
                         # 旧バージョンの設定ファイルから移行する場合は初回のみ新しい標準初期値を適用する
@@ -314,7 +324,7 @@ class WeightEditorImproveWindow(
         self.max_wt = 1
         self.search_mode = 0
         self.darken_value = 150
-        self.interactive = False
+        self.interactive = True
         self.scriptjob = True
         self.dockable = False
         self.floating = True
@@ -323,6 +333,8 @@ class WeightEditorImproveWindow(
         self.bone_vis = True
         self.bone_vis_lines = True
         self.bone_vis_labels = True
+        self.bone_vis_names = True
+        self.bone_vis_label_pos = 'bone'
         self.bone_vis_dashed_tiny = True
         self.bone_vis_mode = 'avg'
         self.slider_stat_mode = 'avg'
@@ -330,6 +342,14 @@ class WeightEditorImproveWindow(
         self.joint_hilite_mode = 'heatmap'
         self.used_joints = False
         self.used_joints_mode = 'exact'
+        self.show_child_bones = False
+        self.child_bone_count = 1
+        self.leak_filter = False
+        self.leak_check_branch = True
+        self.leak_check_opposite = True
+        self.leak_check_tiny = True
+        self.leak_tiny_threshold = 0.05
+        self.leak_ref_mode = False
         self.ui_defaults_version = editor_state.UI_DEFAULTS_VERSION
         self._needs_defaults_save = True
         save_data = {}
@@ -408,6 +428,8 @@ class WeightEditorImproveWindow(
         save_data['bone_vis'] = self.bone_vis_but.isChecked() if hasattr(self, 'bone_vis_but') else True
         save_data['bone_vis_lines'] = getattr(self, 'bone_vis_lines', True)
         save_data['bone_vis_labels'] = getattr(self, 'bone_vis_labels', True)
+        save_data['bone_vis_names'] = getattr(self, 'bone_vis_names', True)
+        save_data['bone_vis_label_pos'] = getattr(self, 'bone_vis_label_pos', 'bone')
         save_data['bone_vis_dashed_tiny'] = getattr(self, 'bone_vis_dashed_tiny', True)
         save_data['bone_vis_mode'] = getattr(self, 'bone_vis_mode', 'avg')
         save_data['slider_stat_mode'] = getattr(self, 'slider_stat_mode', 'avg')
@@ -415,6 +437,13 @@ class WeightEditorImproveWindow(
         save_data['joint_hilite_mode'] = getattr(self, 'joint_hilite_mode', 'heatmap')
         save_data['used_joints'] = self.used_joint_vis_but.isChecked() if hasattr(self, 'used_joint_vis_but') else False
         save_data['used_joints_mode'] = getattr(self, 'used_joints_mode', 'exact')
+        save_data['show_child_bones'] = self.child_bone_but.isChecked() if hasattr(self, 'child_bone_but') else getattr(self, 'show_child_bones', False)
+        save_data['child_bone_count'] = self.child_bone_count_box.value() if hasattr(self, 'child_bone_count_box') else getattr(self, 'child_bone_count', 1)
+        save_data['leak_check_branch'] = getattr(self, 'leak_check_branch', True)
+        save_data['leak_check_opposite'] = getattr(self, 'leak_check_opposite', True)
+        save_data['leak_check_tiny'] = getattr(self, 'leak_check_tiny', True)
+        save_data['leak_tiny_threshold'] = getattr(self, 'leak_tiny_threshold', 0.05)
+        save_data['leak_ref_mode'] = getattr(self, 'leak_ref_mode', False)
         save_data['ui_defaults_version'] = editor_state.UI_DEFAULTS_VERSION
         with open(self.w_file, 'w') as f:
             json.dump(save_data, f)
@@ -422,11 +451,37 @@ class WeightEditorImproveWindow(
     #def moveEvent(self, e):
         #print('window_move :' , e)
         
-    pre_selection_node = []
+    def _init_editor_runtime_state(self):
+        """ウィンドウごとに独立したランタイムコンテナ群を初期化する。"""
+        self.pre_selection_node = []
+        self.search_joint_list = []
+        self.search_side_filter = 'ALL'
+        self.weight_list = []
+        self.pre_hl_nodes = []
+        self.pre_vtx_id_list = []
+        self.temp_vf_face_dict = {}
+        self.temp_vf_vtx_dict = {}
+        self.node_vertex_dict_dict = {}
+        self.pre_node_vtx_dict = {}
+        self.pre_show_dict = {}
+        self.all_influences = []
+        self.pre_current_vtx_dict = {}
+        self.move_inf_list = []
+        self.copy_weights_list = []
+        self.copy_influences_list = []
+        self.copy_cell_list = []
+        self.copy_value_list = []
+        self.copy_relative_pos_list = []
+        self.selected_items = []
+        self.child_bone_influences = set()
+        self.leak_cell_keys = set()
+        self.leak_ref_influences = []
+
     def __init__(self, parent = None, init_pos=False):
         if parent is None:
             parent = qt.get_maya_window()
         super(WeightEditorImproveWindow, self).__init__(parent)
+        self._init_editor_runtime_state()
         self._is_workspace_docked = False
         editor_state.load_plugin()#プラグインロード
         self.setAttribute(Qt.WA_DeleteOnClose)

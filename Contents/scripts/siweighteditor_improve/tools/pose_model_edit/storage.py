@@ -113,6 +113,91 @@ def delete_pose_memory_record(mem_key):
     return False
 
 
+def cleanup_stale_memory_records_for_mesh(mesh_long, keep_record_id=None):
+    """同一メッシュの古いポーズ修正 RAM レコード（別 record_id）を整理する。"""
+    if not mesh_long:
+        return 0
+    store = _get_pose_memory_store()
+    removed = 0
+    keep_id_str = str(keep_record_id or "")
+    for mem_key, data in list(store.items()):
+        if not isinstance(data, dict):
+            continue
+        if data.get("mesh_long") != mesh_long:
+            continue
+        rid = str(data.get("record_id", ""))
+        if keep_id_str and rid == keep_id_str:
+            continue
+        del store[mem_key]
+        removed += 1
+    return removed
+
+
+def _write_json_atomic(file_path, payload):
+    """UTF-8 で一時ファイルへ書き出してから os.replace で安全に置換保存する。"""
+    storage_dir = os.path.dirname(os.path.abspath(file_path))
+    if storage_dir and not os.path.exists(storage_dir):
+        os.makedirs(storage_dir)
+    tmp_path = "{0}.{1}.tmp".format(file_path, uuid.uuid4().hex[:8])
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fp:
+            json.dump(payload, fp, ensure_ascii=False)
+        os.replace(tmp_path, file_path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+    return file_path
+
+
+def _read_json_utf8(file_path):
+    """UTF-8（従来 ASCII 互換）で JSON ファイルを読み込む。"""
+    with open(file_path, "r", encoding="utf-8") as fp:
+        return json.load(fp)
+
+
+def sync_same_mesh_records_restored(mesh_long, current_record_id=None, storage_dir=None):
+    """復元済みになったメッシュを指す古い editing 状態の残骸レコードを restored へ整合更新する。"""
+    if not mesh_long:
+        return 0
+    updated = 0
+    cur_id_str = str(current_record_id or "")
+    short_name = str(mesh_long).split("|")[-1]
+
+    store = _get_pose_memory_store()
+    for _mk, data in list(store.items()):
+        if not isinstance(data, dict):
+            continue
+        rid = str(data.get("record_id", ""))
+        if cur_id_str and rid == cur_id_str:
+            continue
+        if data.get("status") == "editing" and (
+            data.get("mesh_long") == mesh_long or data.get("mesh_short") == short_name
+        ):
+            data["status"] = "restored"
+            updated += 1
+
+    for full_p in list_pose_disk_json_paths(storage_dir=storage_dir):
+        try:
+            data = _read_json_utf8(full_p)
+            if not isinstance(data, dict):
+                continue
+            rid = str(data.get("record_id", ""))
+            if cur_id_str and rid == cur_id_str:
+                continue
+            if data.get("status") == "editing" and (
+                data.get("mesh_long") == mesh_long or data.get("mesh_short") == short_name
+            ):
+                data["status"] = "restored"
+                _write_json_atomic(full_p, data)
+                updated += 1
+        except Exception:
+            continue
+    return updated
+
+
 def clear_pose_memory_records():
     """メモリ上に保持している全ポーズ修正レコードをクリアする。"""
     _get_pose_memory_store().clear()
@@ -134,8 +219,7 @@ def load_pose_payload(rec_path):
         if data is None:
             raise RuntimeError("Pose memory record not found: {0}".format(rec_path))
         return data
-    with open(rec_path, "r") as fp:
-        return json.load(fp)
+    return _read_json_utf8(rec_path)
 
 
 def find_pose_disk_json_by_record_id(record_id, storage_dir=None):
@@ -145,8 +229,7 @@ def find_pose_disk_json_by_record_id(record_id, storage_dir=None):
     matches = []
     for full_p in list_pose_disk_json_paths(storage_dir=storage_dir):
         try:
-            with open(full_p, "r") as fp:
-                data = json.load(fp)
+            data = _read_json_utf8(full_p)
             if isinstance(data, dict) and str(data.get("record_id", "")) == str(record_id):
                 matches.append(full_p)
         except Exception:
@@ -155,7 +238,7 @@ def find_pose_disk_json_by_record_id(record_id, storage_dir=None):
 
 
 def save_pose_payload(rec_path, payload):
-    """メモリレコードまたはディスク JSON へペイロード辞書を保存する。
+    """メモリレコードまたはディスク JSON へペイロード辞書を安全に保存する。
 
     シーン保存時の自動退避で同一 record_id がディスクと RAM の両方に存在する場合も、
     状態（restored 等）が食い違わないよう双方を同期更新する。
@@ -168,16 +251,11 @@ def save_pose_payload(rec_path, payload):
                 try:
                     disk_copy = dict(payload)
                     disk_copy["storage"] = "disk"
-                    with open(disk_p, "w") as fp:
-                        json.dump(disk_copy, fp)
+                    _write_json_atomic(disk_p, disk_copy)
                 except Exception:
                     pass
         return rec_path
-    storage_dir = os.path.dirname(rec_path)
-    if storage_dir and not os.path.exists(storage_dir):
-        os.makedirs(storage_dir)
-    with open(rec_path, "w") as fp:
-        json.dump(payload, fp)
+    _write_json_atomic(rec_path, payload)
     if rec_id:
         mem_key = make_pose_memory_key(rec_id)
         store = _get_pose_memory_store()
@@ -201,8 +279,7 @@ def list_pose_disk_json_paths(storage_dir=None):
         if not os.path.isfile(full_p):
             continue
         try:
-            with open(full_p, "r") as fp:
-                data = json.load(fp)
+            data = _read_json_utf8(full_p)
             if isinstance(data, dict) and ("pose_points" in data) and ("base_points" in data) and ("weights" in data):
                 result.append(full_p)
         except Exception:
@@ -222,8 +299,7 @@ def has_any_pose_disk_json(storage_dir=None):
         if not os.path.isfile(full_p):
             continue
         try:
-            with open(full_p, "r") as fp:
-                data = json.load(fp)
+            data = _read_json_utf8(full_p)
             if isinstance(data, dict) and ("pose_points" in data) and ("base_points" in data) and ("weights" in data):
                 return True
         except Exception:
@@ -243,8 +319,7 @@ def find_pose_disk_json_for_mesh(mesh_long, storage_dir=None):
     best_short_time = ""
     for full_p in list_pose_disk_json_paths(storage_dir=target_dir):
         try:
-            with open(full_p, "r") as fp:
-                data = json.load(fp)
+            data = _read_json_utf8(full_p)
             saved_at = str(data.get("saved_at", ""))
             if data.get("mesh_long") == mesh_long:
                 if best_exact is None or saved_at >= best_exact_time:
@@ -265,6 +340,7 @@ def load_pose_edit_prefs():
         "base_frame": 0,
         "memory_only": False,
         "return_to_base_frame": True,
+        "auto_start_model_edit": False,
         "symmetry_enabled": False,
         "symmetry_space": "world",
         "symmetry_axis": "x",
@@ -273,8 +349,7 @@ def load_pose_edit_prefs():
     if not os.path.isfile(prefs_path):
         return defaults
     try:
-        with open(prefs_path, "r") as fp:
-            data = json.load(fp)
+        data = _read_json_utf8(prefs_path)
         if not isinstance(data, dict):
             return defaults
         space = str(data.get("symmetry_space", "world")).lower()
@@ -287,6 +362,7 @@ def load_pose_edit_prefs():
             "base_frame": int(data.get("base_frame", 0)),
             "memory_only": bool(data.get("memory_only", False)),
             "return_to_base_frame": bool(data.get("return_to_base_frame", True)),
+            "auto_start_model_edit": bool(data.get("auto_start_model_edit", False)),
             "symmetry_enabled": bool(data.get("symmetry_enabled", False)),
             "symmetry_space": space,
             "symmetry_axis": axis,
@@ -305,6 +381,8 @@ def save_pose_edit_prefs(prefs):
             data["memory_only"] = bool(prefs["memory_only"])
         if "return_to_base_frame" in prefs:
             data["return_to_base_frame"] = bool(prefs["return_to_base_frame"])
+        if "auto_start_model_edit" in prefs:
+            data["auto_start_model_edit"] = bool(prefs["auto_start_model_edit"])
         if "symmetry_enabled" in prefs:
             data["symmetry_enabled"] = bool(prefs["symmetry_enabled"])
         if "symmetry_space" in prefs:
@@ -316,8 +394,7 @@ def save_pose_edit_prefs(prefs):
             if ax in ("x", "y", "z"):
                 data["symmetry_axis"] = ax
     try:
-        with open(os.path.join(active_pose_storage_dir(), POSE_PREFS_FILENAME), "w") as fp:
-            json.dump(data, fp)
+        _write_json_atomic(os.path.join(active_pose_storage_dir(), POSE_PREFS_FILENAME), data)
     except Exception:
         pass
     return data
@@ -366,15 +443,32 @@ def unregister_scene_callbacks():
     ids[:] = []
 
 
-def register_scene_callbacks():
-    """シーン保存前自動退避コールバックを重複なく 1 回だけ登録する。"""
+def register_scene_callbacks(on_scene_changed=None):
+    """シーン保存前自動退避およびシーン切替時の再読込コールバックを重複なく登録する。"""
     unregister_scene_callbacks()
+    registered = []
     try:
-        cb_id = om2.MSceneMessage.addCallback(om2.MSceneMessage.kBeforeSave, _on_before_scene_save)
-        _get_callback_id_store().append(cb_id)
-        return cb_id
+        cb_save = om2.MSceneMessage.addCallback(om2.MSceneMessage.kBeforeSave, _on_before_scene_save)
+        registered.append(cb_save)
     except Exception:
-        return None
+        pass
+
+    if callable(on_scene_changed):
+        def _on_after_scene_change(*_args):
+            try:
+                on_scene_changed()
+            except Exception:
+                pass
+
+        for ev in (om2.MSceneMessage.kAfterOpen, om2.MSceneMessage.kAfterNew):
+            try:
+                cb_ev = om2.MSceneMessage.addCallback(ev, _on_after_scene_change)
+                registered.append(cb_ev)
+            except Exception:
+                pass
+
+    _get_callback_id_store().extend(registered)
+    return registered[0] if registered else None
 
 
 def tag_mesh_with_record_id(mesh_long, record_id):
@@ -540,6 +634,14 @@ def resolve_target_mesh_for_pose_record(rec):
 
     fallback = model_edit_core._resolve_target_mesh_for_record(rec)
     if fallback and cmds.objExists(fallback):
+        # フォールバック先のメッシュが別の稼働中ポーズ修正レコード ID に紐づいている場合は誤紐付けを防ぐ
+        if rec_id and cmds.attributeQuery(RECORD_ID_ATTR, node=fallback, exists=True):
+            try:
+                owner_id = str(cmds.getAttr("{0}.{1}".format(fallback, RECORD_ID_ATTR)) or "")
+                if owner_id and owner_id != str(rec_id):
+                    return None, "owned_by_other_record", []
+            except Exception:
+                pass
         return fallback, "ok_by_path", [fallback]
     return None, "missing", []
 
@@ -557,6 +659,14 @@ def sync_pose_record_with_scene(rec):
             "has_skin": False,
             "effective_status": "duplicate_id",
         }
+    if resolve_code == "owned_by_other_record":
+        return {
+            "target_mesh": None,
+            "resolve_code": resolve_code,
+            "candidates": [],
+            "has_skin": False,
+            "effective_status": recorded_status,
+        }
     if not target_mesh or not cmds.objExists(target_mesh):
         return {
             "target_mesh": None,
@@ -570,8 +680,12 @@ def sync_pose_record_with_scene(rec):
     if recorded_status == "editing" and has_skin:
         # 開始処理が Undo されてスキン付きに戻った状態を検知
         eff = "undo_start_detected"
-    elif recorded_status == "restored" and (not has_skin):
-        # 復元後にバインドが外れている状態を検知
+    elif (
+        recorded_status == "restored"
+        and (not has_skin)
+        and resolve_code in ("ok_by_id", "ok_by_id_exact_path")
+    ):
+        # まだ siwePoseRecordId が残っている場合のみ復元後のバインド外れとみなす（後続のモデル修正アンバインドと区別）
         eff = "editing"
     else:
         eff = recorded_status
@@ -598,8 +712,7 @@ def list_all_pose_records(storage_dir=None):
 
     for full_p in list_pose_disk_json_paths(storage_dir=storage_dir):
         try:
-            with open(full_p, "r") as fp:
-                data = json.load(fp)
+            data = _read_json_utf8(full_p)
             rec_id = data.get("record_id", "")
             # シーン保存（kBeforeSave）で退避された同一 record_id が RAM 上で稼働中なら重複表示を防ぐ
             if rec_id and str(rec_id) in mem_record_ids:

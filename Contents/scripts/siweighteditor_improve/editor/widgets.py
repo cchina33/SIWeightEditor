@@ -503,19 +503,29 @@ class PopInputBox(qt.SubWindow):
     """セル右クリック・直接キー入力時にカーソル位置へ表示する小型入力ウィンドウ。"""
 
     closed = Signal()
+    menuRequested = Signal()
 
     def __init__(self, parent=None, value=0.0, mode=0, direct=False, pos=None):
         super(PopInputBox, self).__init__(parent)
         self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint)
+        self.was_canceled = False
+        self._closed_emitted = False
+        self._mode = mode
+        self._direct = direct
 
         if direct:
             self.input = qt.LineEdit(self)
             self.setCentralWidget(self.input)
             self.input.setText(value)
+            box_w, box_h = 64, 24
         else:
-            self.input = QDoubleSpinBox(self)
+            container = QWidget(self)
+            vbox = QVBoxLayout(container)
+            vbox.setContentsMargins(2, 2, 2, 2)
+            vbox.setSpacing(2)
+
+            self.input = QDoubleSpinBox(container)
             self.input.setButtonSymbols(QAbstractSpinBox.NoButtons)
-            self.setCentralWidget(self.input)
 
             max_wt = state.MAXIMUM_WEIGHT
             if mode == 0:
@@ -530,20 +540,102 @@ class PopInputBox(qt.SubWindow):
                 self.input.setDecimals(1)
                 self.input.setRange(-999, 999)
             self.input.selectAll()
+            vbox.addWidget(self.input)
+
+            # クイック入力＆メニュー呼出の 1 クリック操作バーを追加する
+            bar = QHBoxLayout()
+            bar.setContentsMargins(0, 0, 0, 0)
+            bar.setSpacing(2)
+            preset_defs = (
+                ("0", "preset", 0.0, u"ウェイトを 0 に設定"),
+                (".25", "preset", 0.25, u"ウェイトを 0.25 (25%) に設定"),
+                (".5", "preset", 0.5, u"ウェイトを 0.5 (50%) に設定"),
+                ("1", "preset", 1.0, u"ウェイトを 1.0 (100%) に設定"),
+                ("-5%", "delta", -0.05, u"現在値から -0.05 (-5%) 減算"),
+                ("+5%", "delta", 0.05, u"現在値へ +0.05 (+5%) 加算"),
+            )
+            btn_style = (
+                "QPushButton{background:#3c3f44;color:#e6e6e6;border:1px solid #666;padding:1px 3px;font-size:10px;}"
+                "QPushButton:hover{background:#4f545c;}"
+            )
+            for label_text, kind, amount, tip_ja in preset_defs:
+                btn = QPushButton(label_text, container)
+                btn.setFocusPolicy(Qt.NoFocus)
+                btn.setMinimumWidth(26)
+                btn.setFixedHeight(18)
+                btn.setStyleSheet(btn_style)
+                btn.setToolTip(tip_ja)
+                if kind == "preset":
+                    btn.clicked.connect(lambda _=False, v=amount: self._apply_quick_value(v, is_delta=False))
+                else:
+                    btn.clicked.connect(lambda _=False, d=amount: self._apply_quick_value(d, is_delta=True))
+                bar.addWidget(btn)
+
+            menu_btn = QPushButton("...", container)
+            menu_btn.setFocusPolicy(Qt.NoFocus)
+            menu_btn.setFixedSize(22, 18)
+            menu_btn.setStyleSheet(btn_style)
+            menu_btn.setToolTip(u"コピペ・ボーン名コピーメニューを開く")
+            menu_btn.clicked.connect(self._open_context_menu)
+            bar.addWidget(menu_btn)
+
+            vbox.addLayout(bar)
+            self.setCentralWidget(container)
+            box_w, box_h = 204, 48
 
         pos = QCursor.pos()
-        self.resize(50, 24)
-        self.move(pos.x() - 20, pos.y() - 12)
+        self.resize(box_w, box_h)
+        self.move(pos.x() - 24, pos.y() - 12)
 
-        self.input.editingFinished.connect(self.close)
+        self.input.installEventFilter(self)
+        self.input.editingFinished.connect(self._finish_from_input)
         self.show()
 
         self.activateWindow()
         self.raise_()
         self.input.setFocus()
 
+    def _finish_from_input(self):
+        if not self._closed_emitted:
+            self.close()
+
+    def _apply_quick_value(self, ratio, is_delta=False):
+        """クイックボタン押下時に値を更新して即確定する。"""
+        scale = 100.0 if (state.MAXIMUM_WEIGHT == 100.0 or self._mode == 2) else 1.0
+        target_val = ratio * scale
+        if is_delta and self._mode == 0:
+            target_val = max(0.0, self.input.value() + target_val)
+        self.was_canceled = False
+        self.input.blockSignals(True)
+        self.input.setValue(target_val)
+        self.input.blockSignals(False)
+        self.close()
+
+    def _open_context_menu(self):
+        """値変更を行わず従来のコピペ・ボーン名コピーメニューを開く。"""
+        self.was_canceled = True
+        self.close()
+        self.menuRequested.emit()
+
+    def eventFilter(self, obj, event):
+        if obj is self.input and event.type() == QEvent.KeyPress:
+            if event.key() == Qt.Key_Escape:
+                self.was_canceled = True
+                self.close()
+                return True
+        return super(PopInputBox, self).eventFilter(obj, event)
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key_Escape:
+            self.was_canceled = True
+            self.close()
+            return
+        super(PopInputBox, self).keyPressEvent(e)
+
     def closeEvent(self, e):
-        self.closed.emit()
+        if not self._closed_emitted:
+            self._closed_emitted = True
+            self.closed.emit()
 
 
 class RightClickTableView(QTableView):
@@ -551,6 +643,7 @@ class RightClickTableView(QTableView):
 
     rightClicked = Signal()
     keyPressed = Signal(str)
+    shortcutAction = Signal(str)
     ignore_key_input = False
 
     def mouseReleaseEvent(self, e):
@@ -561,7 +654,36 @@ class RightClickTableView(QTableView):
             super(RightClickTableView, self).mouseReleaseEvent(e)
 
     def keyPressEvent(self, e):
-        self.keyPressed.emit(e.text())
+        key = e.key()
+        mods = e.modifiers()
+        has_ctrl = bool(mods & Qt.ControlModifier)
+        has_shift = bool(mods & Qt.ShiftModifier)
+        has_alt = bool(mods & Qt.AltModifier)
+
+        if not self.ignore_key_input:
+            if key in (Qt.Key_Delete, Qt.Key_Backspace) and not (has_ctrl or has_shift or has_alt):
+                self.shortcutAction.emit("zero")
+                return
+            if has_ctrl and not has_alt:
+                if key == Qt.Key_C:
+                    self.shortcutAction.emit("vertex_copy" if has_shift else "cell_copy")
+                    return
+                if key == Qt.Key_V:
+                    self.shortcutAction.emit("vertex_paste" if has_shift else "cell_paste")
+                    return
+
+        if has_ctrl or has_alt:
+            # Ctrl / Alt と数字キー等の組み合わせでは直接数値入力を開かず上位へ流す（Maya の Ctrl+1 分離等との競合回避）
+            if (
+                Qt.Key_0 <= key <= Qt.Key_9
+                or key in (Qt.Key_Minus, Qt.Key_Period)
+                or e.text() in ("0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "-", ".")
+            ):
+                e.ignore()
+                return
+        else:
+            self.keyPressed.emit(e.text())
+
         if self.ignore_key_input:
             return
         super(RightClickTableView, self).keyPressEvent(e)
@@ -572,10 +694,10 @@ class MyHeaderView(QHeaderView):
 
     doubleClicked = Signal(int)
     rightClicked = Signal()
-    active_section_list = []
 
     def __init__(self, parent=None):
         super(MyHeaderView, self).__init__(Qt.Horizontal, parent)
+        self.active_section_list = []
         self._font = QFont("helvetica", 9)
         self._actived_font = QFont("helvetica", 9)
         self._actived_font.setWeight(QFont.DemiBold)
@@ -611,19 +733,26 @@ class MyHeaderView(QHeaderView):
         data = self._get_data(index)
         data = data.split(":")[-1]
         is_active = self.check_section_is_active(index)
+        child_cols = getattr(self.model(), "child_bone_columns", None)
+        is_child_col = bool(child_cols and index in child_cols)
+        if is_child_col:
+            data = "> " + data
 
         font = self._actived_font if is_active else self._font
         painter.setFont(font)
 
         color = self.model().headerData(index, Qt.Horizontal, Qt.BackgroundRole)
-        dark_color = QColor(*map(lambda c: c - 42, color.getRgb()[:3]))
+        dark_color = QColor(*map(lambda c: max(0, c - 42), color.getRgb()[:3]))
         draw_rect = self.rotate_rect(index, rect)
         painter.fillRect(draw_rect, color)
 
         painter.setPen(QPen(dark_color))
         painter.drawRect(draw_rect)
 
-        painter.setPen(QColor(*[230] * 3))
+        if is_child_col and not is_active:
+            painter.setPen(QColor(152, 160, 172))
+        else:
+            painter.setPen(QColor(*[230] * 3))
         tx = int(-rect.height() + self._margin)
         ty = int(rect.left() + (rect.width() + self._descent) / 2.0)
         painter.drawText(tx, ty, data)
@@ -701,6 +830,8 @@ class TableModel(QAbstractTableModel):
         self.weight_lock_cells = set()
         self.header_list = influences
         self.header_color_list = header_color_list
+        self.child_bone_columns = set()
+        self.leak_cells = set()
         self.copy_cell_list = []
         self.copy_vertex_rows = []
         self._data = data
@@ -713,6 +844,8 @@ class TableModel(QAbstractTableModel):
             if role == Qt.DisplayRole:
                 return self.header_list[id].split("|")[-1]
             elif role == Qt.BackgroundRole:
+                if id in self.child_bone_columns:
+                    return QColor(*self.child_bone_header_color)
                 color_id = self.header_color_list[id]
                 return QColor(*self.joint_color_list[color_id])
 
@@ -752,26 +885,28 @@ class TableModel(QAbstractTableModel):
     def columnCount(self, parent=None):
         return len(self._data[0]) - 1 if self.rowCount() else 0
 
-    joint_color_list = [
-        [161, 105, 48],
-        [159, 161, 48],
-        [104, 161, 48],
-        [48, 161, 93],
-        [48, 161, 161],
-        [48, 103, 161],
-        [111, 48, 161],
-        [161, 48, 105],
-    ]
-    v_header_text = [220] * 3
-    v_header_bg = [100] * 3
-    under_weight_color = [230, 54, 54]
-    over_weight_color = [210, 116, 32]
-    over_influence_color = [210, 190, 40]
-    lock_weight_bg_color = [100] * 3
-    lock_weight_text_color = [160] * 3
-    cell_copy_color = [90, 120, 90]
-    vertex_copy_color = [90, 90, 120]
-    cell_vertex_copy_color = [70, 120, 120]
+    joint_color_list = (
+        (161, 105, 48),
+        (159, 161, 48),
+        (104, 161, 48),
+        (48, 161, 93),
+        (48, 161, 161),
+        (48, 103, 161),
+        (111, 48, 161),
+        (161, 48, 105),
+    )
+    v_header_text = (220, 220, 220)
+    v_header_bg = (100, 100, 100)
+    under_weight_color = (230, 54, 54)
+    over_weight_color = (210, 116, 32)
+    over_influence_color = (210, 190, 40)
+    lock_weight_bg_color = (100, 100, 100)
+    lock_weight_text_color = (160, 160, 160)
+    cell_copy_color = (90, 120, 90)
+    vertex_copy_color = (90, 90, 120)
+    cell_vertex_copy_color = (70, 120, 120)
+    child_bone_header_color = (68, 72, 80)
+    leak_cell_bg_color = (118, 56, 50)
 
     def data(self, index, role=Qt.DisplayRole):
         row = index.row()
@@ -788,6 +923,8 @@ class TableModel(QAbstractTableModel):
                 return None
         elif role == Qt.BackgroundRole:
             if row in self.mesh_rows:
+                if column in self.child_bone_columns:
+                    return QColor(*self.child_bone_header_color)
                 color_id = self.header_color_list[column]
                 return QColor(*self.joint_color_list[color_id])
             if row in self.copy_vertex_rows and index in self.copy_cell_list:
@@ -798,6 +935,8 @@ class TableModel(QAbstractTableModel):
                 return QColor(*self.cell_copy_color)
             if (row, column) in self.weight_lock_cells:
                 return QColor(*self.lock_weight_bg_color)
+            if (row, column) in self.leak_cells:
+                return QColor(*self.leak_cell_bg_color)
         elif role == Qt.ForegroundRole:
             zero_flag = False
             color = [210] * 3
@@ -849,8 +988,7 @@ class TableModel(QAbstractTableModel):
     def setData(self, index, value, role=Qt.EditRole):
         if not isinstance(index, tuple):
             if not index.isValid() or not 0 <= index.row() < len(self._data):
-                print("can not set data : retrun")
-                return
+                return False
             row = index.row()
             column = index.column()
         else:
